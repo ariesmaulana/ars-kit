@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 
 	"github.com/rs/zerolog/log"
 
@@ -21,12 +22,18 @@ type AvatarUploader interface {
 	Delete(ctx context.Context, key string) error
 }
 
-// AvatarKeyUpdater persists a user's avatar key. It is satisfied by an
-// adapter over the user module's Storage (BeginTx → UpdateAvatarKey →
-// Commit). The workflow package defines it here so it never imports the
-// user package (user already imports workflow).
+// AvatarKeyUpdater persists a user's avatar key and reports which key it
+// replaced. It is satisfied by an adapter over the user module's Storage
+// (BeginTx → LockUserById → UpdateAvatarKey → Commit). The workflow package
+// defines it here so it never imports the user package (user already imports
+// workflow).
+//
+// The swap must be serialised on the user row: with two concurrent uploads,
+// each step must learn the key it actually replaced. Reading the old key at
+// request time is not enough — both requests can read the same value, and the
+// loser's uploaded object would be orphaned forever.
 type AvatarKeyUpdater interface {
-	UpdateAvatarKey(ctx context.Context, userID int, avatarKey string) error
+	SwapAvatarKey(ctx context.Context, userID int, avatarKey string) (oldKey string, err error)
 }
 
 // ============================================================================
@@ -88,6 +95,8 @@ func (j AvatarUploadJob) Payload() any       { return j.payload }
 
 // AvatarUploadPayload carries the staged upload through the workflow system.
 // MIME and Size are filled in by the UploadFile step from the upload result.
+// OldKey is overwritten by the UploadFile step with the authoritative value
+// returned by the row-locked swap; the request-time value is only a hint.
 type AvatarUploadPayload struct {
 	UserID     int
 	Key        string
@@ -142,7 +151,8 @@ func (w *avatarUploadWorkflow) UploadFile(ctx context.Context, run *Run) error {
 		return err
 	}
 
-	if err := w.keyUpdater.UpdateAvatarKey(ctx, payload.UserID, result.Key); err != nil {
+	oldKey, err := w.keyUpdater.SwapAvatarKey(ctx, payload.UserID, result.Key)
+	if err != nil {
 		log.Err(err).
 			Str("trace_id", run.TraceID).
 			Int("user_id", payload.UserID).
@@ -151,6 +161,9 @@ func (w *avatarUploadWorkflow) UploadFile(ctx context.Context, run *Run) error {
 		return err
 	}
 
+	// Record the key this upload actually replaced so Cleanup deletes the
+	// right object, even when another upload committed in between.
+	payload.OldKey = oldKey
 	payload.MIME = result.MIME
 	payload.Size = result.Size
 
@@ -188,6 +201,18 @@ func (w *avatarUploadWorkflow) Cleanup(ctx context.Context, run *Run) error {
 			Str("staged_path", payload.StagedPath).
 			Msg("workflow avatar_upload: staged file delete failed")
 		return err
+	}
+
+	// The staging layout is stagingDir/<traceId>/<key>. Removing only the file
+	// leaves one empty directory per upload forever, so drop the parent too.
+	// A non-empty directory means another job still uses it; that is not an
+	// error and must not fail the step.
+	if err := os.Remove(filepath.Dir(payload.StagedPath)); err != nil && !os.IsNotExist(err) {
+		log.Debug().
+			Err(err).
+			Str("trace_id", run.TraceID).
+			Str("staged_path", payload.StagedPath).
+			Msg("workflow avatar_upload: staging directory not removed")
 	}
 
 	log.Info().

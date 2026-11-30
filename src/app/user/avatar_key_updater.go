@@ -2,13 +2,15 @@ package user
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/ariesmaulana/ars-kit/src/app/workflow"
 )
 
 // avatarKeyUpdater adapts Storage to the workflow package's AvatarKeyUpdater
-// seam (BeginTx → UpdateAvatarKey → Commit) so the avatar_upload workflow
-// step can persist the new key without the workflow package importing user.
+// seam (BeginTx → LockUserById → UpdateAvatarKey → Commit) so the avatar_upload
+// workflow step can swap the new key without the workflow package importing
+// user.
 type avatarKeyUpdater struct {
 	storage Storage
 }
@@ -19,14 +21,36 @@ func NewAvatarKeyUpdater(storage Storage) workflow.AvatarKeyUpdater {
 	return &avatarKeyUpdater{storage: storage}
 }
 
-func (a *avatarKeyUpdater) UpdateAvatarKey(ctx context.Context, userID int, avatarKey string) error {
+// SwapAvatarKey writes avatarKey and returns the key it replaced ("" when the
+// user had none). The read and the write share one transaction and one row
+// lock, so concurrent uploads serialise and each learns the key it actually
+// replaced. Without the lock both could report the same old key and one
+// uploaded object would be orphaned.
+func (a *avatarKeyUpdater) SwapAvatarKey(ctx context.Context, userID int, avatarKey string) (string, error) {
 	db, err := a.storage.BeginTx(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer db.Rollback()
-	if err := db.UpdateAvatarKey(ctx, userID, avatarKey); err != nil {
-		return err
+
+	user, errType, err := db.LockUserById(ctx, userID)
+	if err != nil {
+		if errType == ErrTypeNotFound {
+			return "", fmt.Errorf("user %d not found: %w", userID, err)
+		}
+		return "", err
 	}
-	return db.Commit()
+
+	oldKey := ""
+	if user.AvatarKey != nil {
+		oldKey = *user.AvatarKey
+	}
+
+	if err := db.UpdateAvatarKey(ctx, userID, avatarKey); err != nil {
+		return "", err
+	}
+	if err := db.Commit(); err != nil {
+		return "", err
+	}
+	return oldKey, nil
 }
