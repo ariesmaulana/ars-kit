@@ -33,10 +33,12 @@ type Config struct {
 	// Workflow engine (PostgreSQL-backed background jobs)
 	WorkflowWorkers         int // Worker goroutines (default: 3)
 	WorkflowPollIntervalSec int // Idle poll delay in seconds (default: 5)
-	WorkflowStaleTimeoutMin int // Processing lock lifetime in minutes (default: 3)
+	WorkflowStaleTimeoutMin int // Claim lifetime before reclaim, in minutes (default: 5)
 	WorkflowDrainTimeoutSec int // Shutdown drain wait in seconds (default: 30)
 	WorkflowBatchSize       int // Jobs claimed per poll (default: 5)
 	WorkflowStepTimeoutSec  int // Per-step execution timeout in seconds (default: 60)
+	WorkflowRetryBackoffSec int // Base retry delay in seconds, doubled per attempt (default: 5)
+	WorkflowRetryMaxSec     int // Retry delay cap in seconds (default: 300)
 
 	JWTSecret       string
 	CORSAllowOrigin string
@@ -151,6 +153,14 @@ func InitConfig() (*Config, error) {
 	if err != nil {
 		errs = append(errs, err)
 	}
+	cfg.WorkflowRetryBackoffSec, err = parseIntEnv("WORKFLOW_RETRY_BACKOFF", envs, 5)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	cfg.WorkflowRetryMaxSec, err = parseIntEnv("WORKFLOW_RETRY_BACKOFF_MAX", envs, 300)
+	if err != nil {
+		errs = append(errs, err)
+	}
 
 	cfg.LoginMaxFailedAttempts, err = parseIntEnv("LOGIN_MAX_FAILED_ATTEMPTS", envs, 5)
 	if err != nil {
@@ -235,6 +245,27 @@ func (c *Config) validate() error {
 	}
 	if c.LoginLockoutMinutes <= 0 {
 		return errors.New("invalid config: LOGIN_LOCKOUT_MINUTES must be positive")
+	}
+
+	if c.WorkflowWorkers <= 0 {
+		return errors.New("invalid config: WORKFLOW_WORKERS must be positive")
+	}
+	if c.WorkflowBatchSize <= 0 {
+		return errors.New("invalid config: WORKFLOW_BATCH_SIZE must be positive")
+	}
+	if c.WorkflowStepTimeoutSec <= 0 {
+		return errors.New("invalid config: WORKFLOW_STEP_TIMEOUT must be positive")
+	}
+	// A claim must outlive the slowest step it protects. The worker renews the
+	// claim right before a step starts, so the batch drain does not count here.
+	if c.WorkflowStaleTimeoutMin*60 <= c.WorkflowStepTimeoutSec {
+		return errors.New("invalid config: WORKFLOW_STALE_TIMEOUT (minutes) must exceed WORKFLOW_STEP_TIMEOUT (seconds)")
+	}
+	if c.WorkflowRetryBackoffSec <= 0 {
+		return errors.New("invalid config: WORKFLOW_RETRY_BACKOFF must be positive")
+	}
+	if c.WorkflowRetryMaxSec < c.WorkflowRetryBackoffSec {
+		return errors.New("invalid config: WORKFLOW_RETRY_BACKOFF_MAX must be >= WORKFLOW_RETRY_BACKOFF")
 	}
 
 	// Email notification: validate required fields per configured provider.

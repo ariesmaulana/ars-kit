@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 )
 
 // Job describes a workflow job to be enqueued. Each workflow definition file
@@ -19,24 +20,26 @@ type Job interface {
 }
 
 // defaultEngine is the engine used by the package-level Register function,
-// installed once at bootstrap via SetDefault.
-var defaultEngine *Engine
+// installed once at bootstrap via SetDefault. It is an atomic pointer so a
+// concurrent Register never observes a torn write.
+var defaultEngine atomic.Pointer[Engine]
 
 // SetDefault installs the engine used by the package-level Register. It is
 // called once at bootstrap, after the engine is created and its definitions
 // are registered.
 func SetDefault(e *Engine) {
-	defaultEngine = e
+	defaultEngine.Store(e)
 }
 
 // Register enqueues a workflow job through the default engine. It is the
 // business-facing API: domain services call it to register a job and never
 // hold an engine reference. It never blocks on execution.
 func Register(ctx context.Context, job Job) (*Entity, error) {
-	if defaultEngine == nil {
+	engine := defaultEngine.Load()
+	if engine == nil {
 		return nil, ErrEngineNotInstalled
 	}
-	return defaultEngine.RegisterJob(ctx, job)
+	return engine.RegisterJob(ctx, job)
 }
 
 // RegisterJob enqueues a job for the named workflow. It resolves the first

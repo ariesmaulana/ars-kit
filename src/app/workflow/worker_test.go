@@ -13,13 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// countingStore never has jobs but counts AcquireNext calls.
+// countingStore never has jobs but counts AcquireBatch calls.
 type countingStore struct {
 	mu       sync.Mutex
 	acquires int
 }
 
 var _ workflow.Store = (*countingStore)(nil)
+
+func (c *countingStore) Health(ctx context.Context) error { return nil }
 
 func (c *countingStore) Insert(ctx context.Context, workflowName, traceID string, payload json.RawMessage, currentStep string) (*workflow.Entity, error) {
 	return nil, nil
@@ -32,16 +34,21 @@ func (c *countingStore) AcquireBatch(ctx context.Context, staleTimeout time.Dura
 	return nil, nil
 }
 
-func (c *countingStore) AdvanceStep(ctx context.Context, id int64, payload json.RawMessage, nextStep string) error {
-	return nil
+func (c *countingStore) RenewLease(ctx context.Context, id int64, lockVersion int) (bool, error) {
+	return true, nil
 }
-func (c *countingStore) Complete(ctx context.Context, id int64, payload json.RawMessage) error {
-	return nil
+func (c *countingStore) AdvanceStep(ctx context.Context, id int64, lockVersion int, payload json.RawMessage, nextStep string) (bool, error) {
+	return true, nil
 }
-func (c *countingStore) UpdateRetry(ctx context.Context, id int64, retryCount int, lastErr string) error {
-	return nil
+func (c *countingStore) Complete(ctx context.Context, id int64, lockVersion int, payload json.RawMessage) (bool, error) {
+	return true, nil
 }
-func (c *countingStore) Fail(ctx context.Context, id int64, lastErr string) error { return nil }
+func (c *countingStore) UpdateRetry(ctx context.Context, id int64, lockVersion int, retryCount int, lastErr string, backoff time.Duration) (bool, error) {
+	return true, nil
+}
+func (c *countingStore) Fail(ctx context.Context, id int64, lockVersion int, lastErr string) (bool, error) {
+	return true, nil
+}
 
 func (c *countingStore) count() int {
 	c.mu.Lock()
@@ -94,15 +101,17 @@ func (s *blockingStep) Run(ctx context.Context, run *workflow.Run) error {
 	return nil
 }
 
-func TestWorkerFailsJobWhenPersistFails(t *testing.T) {
-	// A step succeeds in memory but AdvanceStep fails (DB outage): the worker
-	// must fail the job via store.Fail instead of leaving it 'processing' with
-	// a lost mutation.
+func TestWorkerRetriesWhenPersistingOutcomeFails(t *testing.T) {
+	// The step succeeds in memory but AdvanceStep fails (DB outage). The step is
+	// idempotent by contract, so the worker must schedule a retry instead of
+	// permanently failing a job whose work already happened.
 	fs := newFakeStore()
 	fs.advanceErr = errors.New("connection reset")
 	engine := workflow.NewEngine(fs, workflow.Config{
 		Workers: 1, PollInterval: time.Millisecond, StaleTimeout: time.Minute,
 	})
+	// The retry backoff keeps the job ineligible, so exactly one retry is
+	// recorded before the test cancels the worker.
 	engine.Register(demoDefinition())
 
 	_, err := fs.Insert(context.Background(), "demo", "trace-1", json.RawMessage(`{}`), "First")
@@ -118,7 +127,7 @@ func TestWorkerFailsJobWhenPersistFails(t *testing.T) {
 	require.Eventually(t, func() bool {
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
-		return len(fs.fails) == 1
+		return len(fs.retries) >= 1
 	}, 3*time.Second, 5*time.Millisecond)
 
 	cancel()
@@ -130,11 +139,13 @@ func TestWorkerFailsJobWhenPersistFails(t *testing.T) {
 
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	require.Len(t, fs.fails, 1)
-	assert.Contains(t, fs.fails[0].lastErr, "connection reset")
-	assert.Equal(t, workflow.StatusFailed, fs.entities[1].Status,
-		"a job whose success outcome could not be persisted must be failed, not left processing")
+	require.Len(t, fs.retries, 1)
+	assert.Contains(t, fs.retries[0].lastErr, "connection reset")
+	assert.Equal(t, 1, fs.retries[0].retryCount)
+	assert.Positive(t, fs.retries[0].backoff, "a retry must be scheduled after a backoff")
+	assert.Empty(t, fs.fails, "a transient persistence failure must not fail the job")
 	assert.Empty(t, fs.advances)
+	assert.Equal(t, workflow.StatusWaiting, fs.entities[1].Status)
 }
 
 func TestWorkerFinishesAcquiredJobAfterCancel(t *testing.T) {

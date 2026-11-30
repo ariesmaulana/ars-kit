@@ -125,11 +125,19 @@ func TestStoreAdvanceStep(t *testing.T) {
 				job, err := app.Store.Insert(ctx, "demo", "trace-1", json.RawMessage(`{"total":10000}`), "RegisterUser")
 				require.NoError(t, err)
 
-				// Simulate a previously failed attempt so the reset is observable.
-				require.NoError(t, app.Store.UpdateRetry(ctx, job.ID, 2, "boom"))
+				// A write requires a live claim, so acquire first. retry_count is
+				// set directly: UpdateRetry releases the claim (status='waiting').
+				_, err = app.Pool.Exec(ctx, "UPDATE workflow_job SET retry_count = 2 WHERE id = $1", job.ID)
+				require.NoError(t, err)
 
-				require.NoError(t, app.Store.AdvanceStep(ctx, job.ID,
-					json.RawMessage(`{"total":10000,"order_id":42}`), "GrantPermission"))
+				batch, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, batch, 1)
+
+				applied, err := app.Store.AdvanceStep(ctx, batch[0].ID, batch[0].LockVersion,
+					json.RawMessage(`{"total":10000,"order_id":42}`), "GrantPermission")
+				require.NoError(t, err)
+				require.True(t, applied)
 
 				row := app.getJob(ctx, t, job.ID)
 				assert.JSONEq(t, `{"total":10000,"order_id":42}`, string(row.Payload))
@@ -148,7 +156,13 @@ func TestStoreComplete(t *testing.T) {
 				job, err := app.Store.Insert(ctx, "demo", "trace-1", json.RawMessage(`{}`), "GrantPermission")
 				require.NoError(t, err)
 
-				require.NoError(t, app.Store.Complete(ctx, job.ID, json.RawMessage(`{"invoice_id":789}`)))
+				batch, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, batch, 1)
+
+				applied, err := app.Store.Complete(ctx, batch[0].ID, batch[0].LockVersion, json.RawMessage(`{"invoice_id":789}`))
+				require.NoError(t, err)
+				require.True(t, applied)
 
 				row := app.getJob(ctx, t, job.ID)
 				assert.JSONEq(t, `{"invoice_id":789}`, string(row.Payload))
@@ -168,18 +182,173 @@ func TestStoreUpdateRetryAndFailLeavePayloadUntouched(t *testing.T) {
 				before := app.getJob(ctx, t, job.ID)
 				beforePayload := append([]byte(nil), before.Payload...)
 
-				require.NoError(t, app.Store.UpdateRetry(ctx, job.ID, 1, "temporary failure"))
+				first, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, first, 1)
+
+				// backoff 0 keeps the released job immediately re-acquirable.
+				applied, err := app.Store.UpdateRetry(ctx, first[0].ID, first[0].LockVersion, 1, "temporary failure", 0)
+				require.NoError(t, err)
+				require.True(t, applied)
 				mid := app.getJob(ctx, t, job.ID)
 				assert.Equal(t, workflow.StatusWaiting, mid.Status)
 				assert.Equal(t, 1, mid.RetryCount)
 				assert.Equal(t, "temporary failure", mid.LastError)
 				assert.Equal(t, beforePayload, []byte(mid.Payload), "payload must be byte-for-byte identical")
 
-				require.NoError(t, app.Store.Fail(ctx, job.ID, "permanent failure"))
+				// Fail needs a live claim too: re-acquire after the release.
+				second, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, second, 1)
+
+				applied, err = app.Store.Fail(ctx, second[0].ID, second[0].LockVersion, "permanent failure")
+				require.NoError(t, err)
+				require.True(t, applied)
 				after := app.getJob(ctx, t, job.ID)
 				assert.Equal(t, workflow.StatusFailed, after.Status)
 				assert.Equal(t, "permanent failure", after.LastError)
 				assert.Equal(t, beforePayload, []byte(after.Payload), "payload must be byte-for-byte identical")
+			})
+		})
+	})
+}
+
+func TestStoreLeaseRenewalAndFencing(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "Store lease and fencing", func() {
+			suite.Run(t, "acquire increments lock_version and renewal succeeds for the owner", func(t *testing.T, ctx context.Context, app *WorkflowApp) {
+				_, err := app.Store.Insert(ctx, "demo", "trace-1", json.RawMessage(`{}`), "First")
+				require.NoError(t, err)
+
+				batch, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, batch, 1)
+				assert.Equal(t, 1, batch[0].LockVersion)
+
+				applied, err := app.Store.RenewLease(ctx, batch[0].ID, batch[0].LockVersion)
+				require.NoError(t, err)
+				assert.True(t, applied)
+			})
+
+			suite.Run(t, "every outcome write is rejected for a stale lock_version", func(t *testing.T, ctx context.Context, app *WorkflowApp) {
+				_, err := app.Store.Insert(ctx, "demo", "trace-1", json.RawMessage(`{}`), "First")
+				require.NoError(t, err)
+
+				batch, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, batch, 1)
+				id := batch[0].ID
+				stale := batch[0].LockVersion - 1
+
+				rows := []struct {
+					name   string
+					apply  func() (bool, error)
+					status workflow.Status
+				}{
+					{
+						name:   "renew lease",
+						apply:  func() (bool, error) { return app.Store.RenewLease(ctx, id, stale) },
+						status: workflow.StatusProcessing,
+					},
+					{
+						name:   "advance step",
+						apply:  func() (bool, error) { return app.Store.AdvanceStep(ctx, id, stale, json.RawMessage(`{}`), "Second") },
+						status: workflow.StatusProcessing,
+					},
+					{
+						name:   "complete",
+						apply:  func() (bool, error) { return app.Store.Complete(ctx, id, stale, json.RawMessage(`{}`)) },
+						status: workflow.StatusProcessing,
+					},
+					{
+						name: "retry",
+						apply: func() (bool, error) {
+							return app.Store.UpdateRetry(ctx, id, stale, 1, "boom", time.Second)
+						},
+						status: workflow.StatusProcessing,
+					},
+					{
+						name:   "fail",
+						apply:  func() (bool, error) { return app.Store.Fail(ctx, id, stale, "boom") },
+						status: workflow.StatusProcessing,
+					},
+				}
+
+				for _, row := range rows {
+					t.Run(row.name, func(t *testing.T) {
+						applied, err := row.apply()
+						require.NoError(t, err)
+						assert.False(t, applied, "a stale claim must not write")
+						assert.Equal(t, row.status, app.getJob(ctx, t, id).Status)
+					})
+				}
+			})
+
+			suite.Run(t, "a reclaimed job can only be written by its new owner", func(t *testing.T, ctx context.Context, app *WorkflowApp) {
+				_, err := app.Store.Insert(ctx, "demo", "trace-1", json.RawMessage(`{}`), "First")
+				require.NoError(t, err)
+
+				first, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, first, 1)
+
+				// Simulate a crash: age the claim past the stale timeout.
+				_, err = app.Pool.Exec(ctx, "UPDATE workflow_job SET locked_at = now() - interval '10 minutes' WHERE id = $1", first[0].ID)
+				require.NoError(t, err)
+
+				second, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, second, 1)
+				assert.Greater(t, second[0].LockVersion, first[0].LockVersion)
+
+				staleApplied, err := app.Store.AdvanceStep(ctx, first[0].ID, first[0].LockVersion, json.RawMessage(`{"owner":"old"}`), "Second")
+				require.NoError(t, err)
+				assert.False(t, staleApplied, "the crashed worker must not advance the reclaimed job")
+
+				applied, err := app.Store.AdvanceStep(ctx, second[0].ID, second[0].LockVersion, json.RawMessage(`{"owner":"new"}`), "Second")
+				require.NoError(t, err)
+				assert.True(t, applied)
+
+				row := app.getJob(ctx, t, second[0].ID)
+				assert.Equal(t, "Second", row.CurrentStep)
+				assert.JSONEq(t, `{"owner":"new"}`, string(row.Payload))
+			})
+		})
+	})
+}
+
+func TestStoreRetryBackoff(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "Store retry backoff", func() {
+			suite.Run(t, "a failed attempt is not eligible again until its backoff elapses", func(t *testing.T, ctx context.Context, app *WorkflowApp) {
+				_, err := app.Store.Insert(ctx, "demo", "trace-1", json.RawMessage(`{}`), "First")
+				require.NoError(t, err)
+
+				batch, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, batch, 1)
+
+				applied, err := app.Store.UpdateRetry(ctx, batch[0].ID, batch[0].LockVersion, 1, "boom", time.Minute)
+				require.NoError(t, err)
+				require.True(t, applied)
+
+				row := app.getJob(ctx, t, batch[0].ID)
+				require.NotNil(t, row.NextAttemptAt)
+				assert.WithinDuration(t, time.Now().Add(time.Minute), *row.NextAttemptAt, 5*time.Second)
+
+				// Still backing off: nothing is eligible.
+				again, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				assert.Empty(t, again)
+
+				// Backoff elapsed: the job is eligible again.
+				_, err = app.Pool.Exec(ctx, "UPDATE workflow_job SET next_attempt_at = now() - interval '1 second' WHERE id = $1", batch[0].ID)
+				require.NoError(t, err)
+
+				eligible, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 1)
+				require.NoError(t, err)
+				require.Len(t, eligible, 1)
+				assert.Equal(t, 2, eligible[0].LockVersion, "each acquire increments the fencing token")
 			})
 		})
 	})
