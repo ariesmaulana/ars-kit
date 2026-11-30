@@ -1,4 +1,4 @@
-.PHONY: help build build-linux clean test test-verbose run worker install-deps generate swagger lint migrate-up migrate-down migrate-status migrate-create
+.PHONY: help build build-linux clean test test-verbose run worker install-deps generate swagger lint migrate-up migrate-down migrate-status migrate-create model core verify
 
 # Variables
 APP_NAME=ars-kit
@@ -82,6 +82,20 @@ fmt: ## Format code
 
 vet: ## Run go vet
 	$(GOCMD) vet ./...
+
+# --- Verification gates ------------------------------------------------------
+# No JVM, no external toolchain. Every gate fails loudly when its input is
+# missing and must never report success without producing its own report.
+MODEL_DIR=spec/model
+
+model: ## Explicit-state model check of the workflow design (spec/model)
+	@test -d "$(MODEL_DIR)" || { echo "model: $(MODEL_DIR) does not exist"; exit 1; }
+	$(GOTEST) -tags model ./$(MODEL_DIR)/ -count=1 -v -timeout 120s
+
+core: ## Property tests for the pure core (internal/core), one set per P-ID
+	$(GOTEST) ./internal/core/ -count=1 -v
+
+verify: model core test ## Run every verification gate (no gate may be skipped)
 
 migrate-up: ## Apply migrations: make migrate-up [domain]
 	go run ./cmd/migrate up $(filter-out $@,$(MAKECMDGOALS))

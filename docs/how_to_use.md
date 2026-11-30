@@ -109,11 +109,13 @@ Worker behavior is tuned in `.env`:
 | Variable | Default | Meaning |
 |---|---|---|
 | `WORKFLOW_WORKERS` | 3 | worker goroutines per process |
-| `WORKFLOW_POLL_INTERVAL` | 5 (s) | idle poll delay, also the de facto retry delay |
-| `WORKFLOW_STALE_TIMEOUT` | 3 (min) | reclaim jobs stuck in `processing` (must exceed batch × slowest step) |
+| `WORKFLOW_POLL_INTERVAL` | 5 (s) | idle poll delay, used only when the queue is empty |
+| `WORKFLOW_STALE_TIMEOUT` | 5 (min) | reclaim a claim that was not renewed (must exceed `WORKFLOW_STEP_TIMEOUT`) |
 | `WORKFLOW_DRAIN_TIMEOUT` | 30 (s) | graceful-shutdown wait for in-flight steps |
 | `WORKFLOW_BATCH_SIZE` | 5 | jobs claimed per poll |
 | `WORKFLOW_STEP_TIMEOUT` | 60 (s) | per-step execution timeout (must be < `WORKFLOW_STALE_TIMEOUT`) |
+| `WORKFLOW_RETRY_BACKOFF` | 5 (s) | base retry delay, doubled per attempt |
+| `WORKFLOW_RETRY_BACKOFF_MAX` | 300 (s) | retry delay cap |
 
 ---
 
