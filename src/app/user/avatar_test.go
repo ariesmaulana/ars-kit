@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ariesmaulana/ars-kit/src/app/upload"
 	"github.com/ariesmaulana/ars-kit/src/app/upload/uploadfakes"
@@ -73,11 +74,21 @@ func TestStorageUpdateAvatarKey(t *testing.T) {
 // avatarTestEngine registers the avatar_upload definition on a fresh
 // default engine so UploadAvatar's workflow.Register succeeds in tests.
 func avatarTestEngine(app *UserApp, uploader *uploadfakes.UploaderFake) (*workflow.Engine, workflow.Store, func()) {
+	// The service enqueues through the process-global default engine, so hold
+	// the same mutex the Register scenarios use until the scenario's teardown.
+	// Without it, two parallel scenarios can swap the default engine and a
+	// Register call lands in the wrong schema (or sees nil).
+	registerWorkflowMu.Lock()
+
 	store := workflow.NewStore(app.Pool)
 	engine := workflow.NewEngine(store, workflow.Config{})
 	engine.Register(workflow.AvatarUploadWorkflow(uploader, user.NewAvatarKeyUpdater(app.Storage)))
 	workflow.SetDefault(engine)
-	return engine, store, func() { workflow.SetDefault(nil) }
+
+	return engine, store, func() {
+		workflow.SetDefault(nil)
+		registerWorkflowMu.Unlock()
+	}
 }
 
 // getAvatarJob reads a workflow_job row back into an Entity the Executor
@@ -93,6 +104,22 @@ func getAvatarJob(ctx context.Context, t *testing.T, app *UserApp, traceID strin
 	e.Payload = payload
 	e.Status = workflow.Status(status)
 	return &e
+}
+
+// acquireAvatarJob claims the job for traceID so the executor sees
+// status='processing' with a live fencing token, exactly as the worker does.
+// The executor no longer writes to an unclaimed ('waiting') row.
+func acquireAvatarJob(ctx context.Context, t *testing.T, store workflow.Store, traceID string) *workflow.Entity {
+	t.Helper()
+	batch, err := store.AcquireBatch(ctx, 5*time.Minute, 50)
+	require.NoError(t, err)
+	for _, e := range batch {
+		if e.TraceID == traceID {
+			return e
+		}
+	}
+	t.Fatalf("avatar job %q was not acquired", traceID)
+	return nil
 }
 
 func TestServiceUploadAvatar(t *testing.T) {
@@ -253,14 +280,14 @@ func TestServiceUploadAvatar(t *testing.T) {
 				executor := workflow.NewExecutor(engine, store)
 
 				// Step 1: upload + persist avatar_key.
-				step1 := getAvatarJob(ctx, t, app, "trace-avatar-e2e")
+				step1 := acquireAvatarJob(ctx, t, store, "trace-avatar-e2e")
 				require.Equal(t, "UploadFile", step1.CurrentStep)
 				require.NoError(t, executor.Execute(ctx, step1))
 				require.Equal(t, 1, fakeUploader.UploadCallCount())
 				_, req := fakeUploader.UploadArgsForCall(0)
 				assert.Equal(t, "photo.jpg", req.Filename)
 
-				step2 := getAvatarJob(ctx, t, app, "trace-avatar-e2e")
+				step2 := acquireAvatarJob(ctx, t, store, "trace-avatar-e2e")
 				assert.Equal(t, "Cleanup", step2.CurrentStep)
 				var payload workflow.AvatarUploadPayload
 				require.NoError(t, json.Unmarshal(step2.Payload, &payload))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/ariesmaulana/ars-kit/database"
 	"github.com/ariesmaulana/ars-kit/src/app/workflow"
@@ -57,18 +58,21 @@ func (app *WorkflowApp) getJob(ctx context.Context, t *testing.T, id int64) *wor
 	var payload []byte
 	var status string
 	var lastErr *string
+	var nextAttemptAt *time.Time
 	err := app.Pool.QueryRow(ctx, `
-SELECT id, workflow_name, trace_id, payload, status, current_step, retry_count, last_error, locked_at, created_at, updated_at
+SELECT id, workflow_name, trace_id, payload, status, current_step, retry_count, last_error, locked_at, created_at, updated_at, lock_version, next_attempt_at
 FROM workflow_job
 WHERE id = $1`, id).
 		Scan(&e.ID, &e.WorkflowName, &e.TraceID, &payload, &status, &e.CurrentStep,
-			&e.RetryCount, &lastErr, &e.LockedAt, &e.CreatedAt, &e.UpdatedAt)
+			&e.RetryCount, &lastErr, &e.LockedAt, &e.CreatedAt, &e.UpdatedAt,
+			&e.LockVersion, &nextAttemptAt)
 	require.NoError(t, err)
 	e.Payload = json.RawMessage(payload)
 	e.Status = workflow.Status(status)
 	if lastErr != nil {
 		e.LastError = *lastErr
 	}
+	e.NextAttemptAt = nextAttemptAt
 	return &e
 }
 

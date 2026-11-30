@@ -110,12 +110,13 @@ func buildApp(conf *config.Config, db *database.PostgresDB) *App {
 	// code enqueues jobs through the package-level workflow.Register; the
 	// worker command executes them.
 	workflowEngine := workflow.NewEngine(workflow.NewStore(db.Pool), workflow.Config{
-		Workers:      conf.WorkflowWorkers,
-		PollInterval: time.Duration(conf.WorkflowPollIntervalSec) * time.Second,
-		StaleTimeout: time.Duration(conf.WorkflowStaleTimeoutMin) * time.Minute,
-		DrainTimeout: time.Duration(conf.WorkflowDrainTimeoutSec) * time.Second,
-		BatchSize:    conf.WorkflowBatchSize,
-		StepTimeout:  time.Duration(conf.WorkflowStepTimeoutSec) * time.Second,
+		Workers:         conf.WorkflowWorkers,
+		PollInterval:    time.Duration(conf.WorkflowPollIntervalSec) * time.Second,
+		StaleTimeout:    time.Duration(conf.WorkflowStaleTimeoutMin) * time.Minute,
+		BatchSize:       conf.WorkflowBatchSize,
+		StepTimeout:     time.Duration(conf.WorkflowStepTimeoutSec) * time.Second,
+		RetryBackoff:    time.Duration(conf.WorkflowRetryBackoffSec) * time.Second,
+		RetryBackoffMax: time.Duration(conf.WorkflowRetryMaxSec) * time.Second,
 	})
 
 	// end of foundation module
@@ -280,6 +281,14 @@ func serve(conf *config.Config, app *App) {
 // (or any other process) are executed here.
 func worker(conf *config.Config, app *App) {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Fail loudly at startup when the queue table is missing. Without this a
+	// worker with no migrations just logs acquire errors forever and looks idle.
+	if err := app.WorkflowEngine.Health(ctx); err != nil {
+		log.Fatal().Err(err).Msg("Workflow queue is not reachable — apply migrations before starting the worker")
+	}
+
 	done := make(chan struct{})
 	go func() {
 		app.WorkflowEngine.Run(ctx)

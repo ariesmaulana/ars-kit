@@ -19,26 +19,37 @@ type worker struct {
 }
 
 // Run polls until ctx is cancelled. Jobs acquired before cancellation are
-// executed on a background context so they finish even mid-shutdown; only the
-// next poll is skipped.
+// executed on a background context so the in-flight step finishes; the rest of
+// the claimed batch is handed back to stale reclaim.
 //
 // The loop is a hot loop: after draining a non-empty batch it acquires again
 // immediately, so step-to-step latency is not bound by PollInterval. It only
 // sleeps PollInterval when an acquire comes back empty, which keeps the loop
-// self-limiting under load.
+// self-limiting under load. A failed step is not immediately eligible again —
+// UpdateRetry schedules it after a backoff — so retries cannot spin.
 func (w *worker) Run(ctx context.Context, wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	ticker := time.NewTicker(w.cfg.PollInterval)
 	defer ticker.Stop()
 
+	acquireFailures := 0
 	for {
 		batch, err := w.store.AcquireBatch(ctx, w.cfg.StaleTimeout, w.cfg.BatchSize)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			log.Debug().Err(err).Msg("workflow: failed to acquire next jobs")
+			acquireFailures++
+			log.Error().
+				Err(err).
+				Int("consecutive_failures", acquireFailures).
+				Msg("workflow: failed to acquire jobs")
+		} else if acquireFailures > 0 {
+			log.Info().
+				Int("after_failures", acquireFailures).
+				Msg("workflow: job acquisition recovered")
+			acquireFailures = 0
 		}
 
 		if len(batch) == 0 {
@@ -52,18 +63,22 @@ func (w *worker) Run(ctx context.Context, wg *sync.WaitGroup) {
 		}
 
 		for _, job := range batch {
-			// Deliberately background context: once a job is acquired, let it
-			// finish even if the parent ctx is cancelled mid-step.
+			if ctx.Err() != nil {
+				// Shutting down: stop taking work from this batch. The remaining
+				// jobs keep their claim and are reclaimed by the next worker
+				// after StaleTimeout.
+				return
+			}
+			// Deliberately background context: once a job is acquired, let its
+			// current step finish even if the parent ctx is cancelled mid-step.
 			if err := w.executor.Execute(context.Background(), job); err != nil {
-				// Execute only returns an error when persisting the success
-				// outcome (AdvanceStep/Complete) failed: the step ran and mutated
-				// its payload in memory, but that mutation never reached the DB,
-				// so the job's state is inconsistent. Fail it instead of leaving
-				// it 'processing' until stale reclaim re-executes the step.
-				log.Error().Err(err).Int64("job_id", job.ID).Msg("workflow: failed to persist execution result, failing job")
-				if failErr := w.store.Fail(context.Background(), job.ID, err.Error()); failErr != nil {
-					log.Error().Err(failErr).Int64("job_id", job.ID).Msg("workflow: failed to record failure after persist error")
-				}
+				// Execute reports an error only when it could not record the
+				// outcome at all (DB unavailable). The job keeps its claim and
+				// is retried by stale reclaim once the database is back.
+				log.Error().
+					Err(err).
+					Int64("job_id", job.ID).
+					Msg("workflow: execution did not record an outcome; leaving it to stale reclaim")
 			}
 		}
 	}

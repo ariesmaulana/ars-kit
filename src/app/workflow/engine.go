@@ -29,14 +29,20 @@ func NewEngine(store Store, cfg Config) *Engine {
 	if cfg.StaleTimeout <= 0 {
 		cfg.StaleTimeout = def.StaleTimeout
 	}
-	if cfg.DrainTimeout <= 0 {
-		cfg.DrainTimeout = def.DrainTimeout
-	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = def.BatchSize
 	}
 	if cfg.StepTimeout <= 0 {
 		cfg.StepTimeout = def.StepTimeout
+	}
+	if cfg.RetryBackoff <= 0 {
+		cfg.RetryBackoff = def.RetryBackoff
+	}
+	if cfg.RetryBackoffMax < cfg.RetryBackoff {
+		cfg.RetryBackoffMax = def.RetryBackoffMax
+		if cfg.RetryBackoffMax < cfg.RetryBackoff {
+			cfg.RetryBackoffMax = cfg.RetryBackoff
+		}
 	}
 
 	e := &Engine{
@@ -75,9 +81,16 @@ func (e *Engine) definition(name string) (*Definition, bool) {
 	return d, ok
 }
 
+// Health reports whether the queue table is reachable. Call it once before
+// Run so a missing migration fails at startup instead of looking like an idle
+// worker.
+func (e *Engine) Health(ctx context.Context) error {
+	return e.store.Health(ctx)
+}
+
 // Run starts every worker and blocks until ctx is cancelled and all workers
-// have stopped. On cancellation, workers stop acquiring new jobs; the
-// currently-executing step (run on a background context) is allowed to finish.
+// have stopped. On cancellation, workers stop acquiring new jobs; the step
+// already in flight (run on a background context) is allowed to finish.
 func (e *Engine) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, w := range e.workers {
