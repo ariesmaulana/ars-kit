@@ -33,8 +33,10 @@ go run src/main.go worker
 
 Shutdown: SIGTERM/`Ctrl-C` on `worker` stops workers from acquiring new jobs,
 lets the in-flight step finish (bounded by `WORKFLOW_DRAIN_TIMEOUT`), then
-exits. Anything left `processing` is reclaimed by the next `worker` start via
-stale reclaim (see below) — no operator intervention.
+exits. Any claimed job that did not run is left `processing` and reclaimed by
+the next `worker` start via stale reclaim (see below) — no operator
+intervention. `worker` checks the queue at startup and exits `Fatal` when the
+table is missing.
 
 ---
 
@@ -163,57 +165,37 @@ Each workflow file ships its own job type + constructor (e.g.
 
 ---
 
-## The demo workflow (end to end)
+## Reference workflows
 
-`src/app/workflow/demo_workflow.go` — the reference example. The user module's
-service is the domain seam (`workflow.UserService` interface), satisfied by
-`user.Service`.
+Two workflows ship in the engine and serve as the pattern to copy.
+
+### `send_email` (`src/app/workflow/send_email_workflow.go`)
+
+One step, fire-and-forget. The user module enqueues it from `queueEmail`:
 
 ```go
-func DemoWorkflow(userService UserService) *Definition {
-	w := &demoWorkflow{userService: userService}
-
-	return &Definition{
-		Name:       "demo",
-		MaxRetries: 3,
-		NewPayload: func() any { return &DemoWorkflowInput{} },
-		Steps: []Step{
-			StepFunc("RegisterUser", w.RegisterUser),
-			StepFunc("GrantPermission", w.GrantPermission),
-		},
-	}
-}
+workflow.Register(ctx, workflow.NewSendEmailJob(traceID, msg))
 ```
 
-- **Step 1 `RegisterUser`** — validates the payload, checks idempotency
-  (`UserID != 0` → already done, return nil), calls
-  `userService.RegisterUser`, stores `payload.UserID`.
-- **Step 2 `GrantPermission`** — validates `UserID`, calls
-  `userService.GrantPermissionSystem(..., "default")`, which grants the
-  `default` permission to the new user.
+The step calls the `EmailService` seam. It is **not** idempotent on the
+provider side: at-least-once execution plus a timeout retry can send the same
+message twice. Treat email delivery as at-least-once, or make the step carry a
+dedupe marker.
 
-The user module exposes the seams the workflow needs:
+### `avatar_upload` (`src/app/workflow/avatar_upload_workflow.go`)
 
-- `user.DemoWorkflow(ctx, input)` — the handler-facing method that just calls
-  `workflow.Register(...)`.
-- `user.RegisterUser(ctx, *workflow.RegisterUserInput)` — creates the user,
-  idempotent on unique constraint (returns the existing user on re-run).
-- `user.GrantPermissionSystem(ctx, *workflow.GrantPermissionInput)` — grants
-  without the super-user actor check, returning a typed `Success`/`Message`/
-  `ErrorCode` output like the rest of the service contract. It is **not** the
-  admin `user.GrantPermission` (actor-gated, backs the admin endpoint) — a
-  background step has no actor.
+Two steps showing a staged file and a mutable payload:
 
-Trigger it:
+- **`UploadFile`** reads the staged file, uploads it under the service-minted
+  key, then swaps `users.avatar_key` in one row-locked transaction
+  (`SwapAvatarKey`) and stores the key it actually replaced in `payload.OldKey`.
+- **`Cleanup`** deletes `payload.OldKey` and removes the staged file **and its
+  `stagingDir/<traceId>` directory**.
 
-```bash
-curl -X POST http://localhost:8080/api/v1/users/register-workflow \
-     -H 'Content-Type: application/json' \
-     -d '{"username":"wf_jane","email":"wf_jane@example.com","full_name":"Jane Workflow","password":"supersecret"}'
-```
-
-→ `202 {"success":true,"message":"Demo workflow queued"}` — the `serve`
-process enqueues; the `worker` process executes.
+The swap exists because reading the old key at request time is racy: two
+concurrent uploads both read the same value, the loser's object is never
+referenced and never deleted. The row lock makes each step learn the key it
+really replaced, so `Cleanup` always targets the right object.
 
 ---
 
@@ -223,25 +205,34 @@ process enqueues; the `worker` process executes.
 
 ```sql
 CREATE TABLE workflow_job (
-    id            bigserial PRIMARY KEY,
-    workflow_name varchar     NOT NULL,
-    trace_id      varchar     NOT NULL,
-    payload       jsonb       NOT NULL,
-    status        varchar     NOT NULL DEFAULT 'waiting',
-    current_step  varchar     NOT NULL,
-    retry_count   int         NOT NULL DEFAULT 0,
-    last_error    text,
-    locked_at     timestamptz,
-    created_at    timestamptz NOT NULL DEFAULT now(),
-    updated_at    timestamptz NOT NULL DEFAULT now(),
+    id              bigserial PRIMARY KEY,
+    workflow_name   varchar     NOT NULL,
+    trace_id        varchar     NOT NULL,
+    payload         jsonb       NOT NULL,
+    status          varchar     NOT NULL DEFAULT 'waiting'
+                    CHECK (status IN ('waiting','processing','done','failed')),
+    current_step    varchar     NOT NULL,
+    retry_count     int         NOT NULL DEFAULT 0,
+    last_error      text,
+    locked_at       timestamptz,
+    lock_version    int         NOT NULL DEFAULT 0,
+    next_attempt_at timestamptz,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    updated_at      timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT uq_workflow_job_name_trace UNIQUE (workflow_name, trace_id)
 );
 
-CREATE INDEX idx_workflow_job_status ON workflow_job (status, updated_at);
+CREATE INDEX idx_workflow_job_acquire ON workflow_job (created_at)
+    WHERE status IN ('waiting','processing');
+CREATE INDEX idx_workflow_job_next_attempt ON workflow_job (next_attempt_at)
+    WHERE status = 'waiting';
 ```
 
-Statuses: `waiting` → `processing` → `waiting` (next step) / `done` /
+Statuses: `waiting` → `processing` → `waiting` (next step or retry) / `done` /
 `failed`.
+
+`lock_version` is a **fencing token**: every acquire increments it. `locked_at`
+is the claim, `next_attempt_at` is the retry schedule.
 
 Migration lives in `src/app/workflow/sql/` (goose, registered in
 `database.All`): `make migrate-up workflow`.
@@ -250,12 +241,14 @@ Migration lives in `src/app/workflow/sql/` (goose, registered in
 
 ```go
 type Store interface {
+	Health(ctx) error
 	Insert(ctx, workflowName, traceID string, payload json.RawMessage, currentStep string) (*Entity, error)
 	AcquireBatch(ctx, staleTimeout time.Duration, limit int) ([]*Entity, error)
-	AdvanceStep(ctx, id int64, payload json.RawMessage, nextStep string) error
-	Complete(ctx, id int64, payload json.RawMessage) error
-	UpdateRetry(ctx, id int64, retryCount int, lastErr string) error // never touches payload
-	Fail(ctx, id int64, lastErr string) error                        // never touches payload
+	RenewLease(ctx, id int64, lockVersion int) (bool, error)
+	AdvanceStep(ctx, id int64, lockVersion int, payload json.RawMessage, nextStep string) (bool, error)
+	Complete(ctx, id int64, lockVersion int, payload json.RawMessage) (bool, error)
+	UpdateRetry(ctx, id int64, lockVersion int, retryCount int, lastErr string, backoff time.Duration) (bool, error)
+	Fail(ctx, id int64, lockVersion int, lastErr string) (bool, error)
 }
 ```
 
@@ -263,80 +256,109 @@ The Store only handles `json.RawMessage` bytes — it never unmarshals payloads
 into concrete types (that is exclusively the Executor's job, via
 `Definition.NewPayload`).
 
-### Atomicity
+Every outcome write carries `lockVersion` and returns `applied bool`. A write
+that no longer owns the row returns `applied=false` and changes nothing.
 
-Payload + step advance (or completion) are persisted in **one** SQL
+### Atomicity and fencing
+
+Payload + step advance (or completion) are persisted in **one** guarded
 statement:
 
 ```sql
 -- success, more steps remain
-UPDATE workflow_job SET payload = $2, current_step = $3, status = 'waiting',
-       retry_count = 0, updated_at = now() WHERE id = $1;
+UPDATE workflow_job
+SET payload = $3, current_step = $4, status = 'waiting',
+    retry_count = 0, next_attempt_at = NULL, updated_at = now()
+WHERE id = $1 AND lock_version = $2 AND status = 'processing';
 
 -- success, last step
-UPDATE workflow_job SET payload = $2, status = 'done', updated_at = now() WHERE id = $1;
+UPDATE workflow_job
+SET payload = $3, status = 'done', next_attempt_at = NULL, updated_at = now()
+WHERE id = $1 AND lock_version = $2 AND status = 'processing';
 ```
 
-`retry_count` resets on a successful advance — retries are scoped to a single
-step, not the whole workflow.
+The guard is what makes stale reclaim safe. A worker whose claim was taken over
+presents an old `lock_version`, writes zero rows, and discards its in-memory
+result. `retry_count` resets on a successful advance — retries are scoped to a
+single step, not the whole workflow.
 
 ### Retry rule
 
 ```
 step fails → retry_count + 1
-             ├─ retry_count <= MaxRetries → status = waiting (same step, last-known-good payload)
-             └─ otherwise                → status = failed (last_error set)
+             ├─ retry_count <= MaxRetries → status = 'waiting',
+             │                              next_attempt_at = now() + backoff
+             └─ otherwise                → status = 'failed' (last_error set)
 ```
 
-No delayed/backoff retry: `PollInterval` is the de facto retry delay. Retry
-never restarts the workflow.
+`backoff = RetryBackoff × 2^(retry_count-1)`, capped at `RetryBackoffMax`
+(defaults: 5s, 10s, 20s …, max 5m). A failed attempt's payload mutations are
+never persisted, so the retry re-runs against the last known-good payload.
+
+Retry never restarts the workflow. A persist failure after a successful step
+takes the same path: the step is idempotent by contract, so re-running it is
+preferred over permanently failing work whose side effects already happened.
 
 ### Stale reclaim (crash recovery)
 
 There is **no reaper process**. The acquire query treats a `processing` row
-older than `StaleTimeout` as re-acquirable, in the same query as picking up
-`waiting` rows (`FOR UPDATE SKIP LOCKED`). A crashed worker's jobs are
-naturally picked up on the next poll by any live worker. This is why step
-idempotency is mandatory: two workers can legitimately execute the same step if
-the first was slow rather than crashed. `StaleTimeout` must exceed the
-worst-case batch drain (`BatchSize × slowest step`) or a legitimately-draining
-batch can be re-acquired.
+whose `locked_at` is older than `StaleTimeout` as re-acquirable, in the same
+statement as picking up `waiting` rows (`FOR UPDATE SKIP LOCKED`), and bumps
+`lock_version`.
+
+A crashed worker's jobs are picked up on the next poll by any live worker. A
+slow-but-alive worker does not lose its job: it calls `RenewLease` immediately
+before every step, so a job that waited behind earlier jobs in its batch is
+refreshed before it starts. `StaleTimeout` therefore only has to exceed one
+`StepTimeout` plus a margin — not the whole batch drain. `config.validate()`
+rejects a `StaleTimeout` that is not larger than `StepTimeout`.
 
 ---
 
 ## Worker lifecycle
 
 ```
-worker start → acquire batch → execute each job → acquire again if batch was
-non-empty → sleep PollInterval only when the queue is empty → …
+worker start → Health() → acquire batch → for each claimed job:
+                 renew claim → run step → persist outcome
+              → acquire again if batch was non-empty
+              → sleep PollInterval only when the queue is empty
 ```
 
 The loop is a **hot loop**: after draining a non-empty batch the worker acquires
-again immediately, so step-to-step latency is not bound by `PollInterval` — it
-only sleeps when an acquire comes back empty, which keeps it self-limiting
-under load. Each job still executes synchronously on a background context. On
-`ctx` cancellation the worker stops acquiring; the currently-executing step
-runs to completion.
+again immediately, so step-to-step latency is not bound by `PollInterval`.
+Retries do not spin — `UpdateRetry` sets `next_attempt_at`, so the failed job is
+not eligible until its backoff elapses.
 
-Acquire query (batch + stale reclaim inline):
+`worker` calls `Engine.Health` before `Run`. A missing `workflow_job` table
+(migration not applied) is a `Fatal` at startup instead of an idle worker that
+logs acquire failures forever.
+
+Each job executes synchronously on a background context, so the in-flight step
+finishes when the parent context is cancelled. The rest of the claimed batch is
+returned to stale reclaim rather than executed during shutdown.
+
+Acquire query (batch + retry eligibility + stale reclaim, one statement):
 
 ```sql
 UPDATE workflow_job
-SET status = 'processing', locked_at = now(), updated_at = now()
-WHERE id = (
+SET status = 'processing',
+    locked_at = now(),
+    updated_at = now(),
+    lock_version = lock_version + 1,
+    next_attempt_at = NULL
+WHERE id IN (
     SELECT id FROM workflow_job
-    WHERE status = 'waiting'
+    WHERE (status = 'waiting' AND (next_attempt_at IS NULL OR next_attempt_at <= now()))
        OR (status = 'processing' AND locked_at < now() - $1::interval)
     ORDER BY created_at
     FOR UPDATE SKIP LOCKED
     LIMIT $2
 )
-RETURNING id, workflow_name, trace_id, payload, current_step, retry_count, last_error, locked_at, created_at, updated_at;
+RETURNING id, workflow_name, trace_id, payload, status, current_step,
+          retry_count, last_error, locked_at, created_at, updated_at, lock_version;
 ```
 
 ---
-
-## Executor
 
 The Executor is the core and the only component allowed to modify workflow
 execution state:
@@ -346,9 +368,15 @@ execution state:
    step list in `last_error`)
 3. unmarshal the persisted payload via `NewPayload` (failure → fail loudly, no
    panic)
-4. run the step — panics are recovered and converted into step errors
-5. success → marshal the mutated payload, atomic `AdvanceStep` / `Complete`
-6. failure → `UpdateRetry` / `Fail` — payload column untouched
+4. `RenewLease` for the claim — a lost claim means another worker owns the job,
+   so the step does not run
+5. run the step with `StepTimeout`; the step runs in its own goroutine, so a
+   step that ignores cancellation cannot pin the worker forever. A step that
+   returns success after the deadline is treated as a timeout and not persisted.
+   Panics are recovered **with their stack trace**
+6. success → marshal the mutated payload, guarded `AdvanceStep` / `Complete`
+7. failure → `UpdateRetry` (with backoff) / `Fail` — payload column untouched
+8. `applied=false` on any write → the claim was lost; log and discard
 
 The "fail loudly" paths exist for **definition drift across deploys**: if a
 deploy renames/removes a step or changes a payload struct while jobs are
@@ -361,11 +389,13 @@ stuck. Operators drain in-flight jobs before breaking deploys.
 
 ```go
 type Config struct {
-	Workers      int           // default 3
-	PollInterval time.Duration // default 5s — idle sleep when queue is empty
-	StaleTimeout time.Duration // default 3m — must exceed BatchSize × slowest step
-	DrainTimeout time.Duration // default 30s — shutdown drain wait
-	BatchSize    int           // default 5 — jobs claimed per poll
+	Workers         int           // default 3
+	PollInterval    time.Duration // default 5s  — idle sleep when queue is empty
+	StaleTimeout    time.Duration // default 5m  — must exceed StepTimeout
+	BatchSize       int           // default 5   — jobs claimed per poll
+	StepTimeout     time.Duration // default 60s — per-step bound
+	RetryBackoff    time.Duration // default 5s  — base retry delay
+	RetryBackoffMax time.Duration // default 5m  — retry delay cap
 }
 ```
 
@@ -375,13 +405,15 @@ Env vars (loaded in `config/config.go`, applied in `main.go` → `buildApp`):
 |---|---|---|
 | `WORKFLOW_WORKERS` | workers | 3 |
 | `WORKFLOW_POLL_INTERVAL` | seconds | 5 |
-| `WORKFLOW_STALE_TIMEOUT` | minutes | 3 |
+| `WORKFLOW_STALE_TIMEOUT` | minutes | 5 |
 | `WORKFLOW_DRAIN_TIMEOUT` | seconds | 30 |
 | `WORKFLOW_BATCH_SIZE` | jobs per poll | 5 |
+| `WORKFLOW_STEP_TIMEOUT` | seconds | 60 |
+| `WORKFLOW_RETRY_BACKOFF` | seconds | 5 |
+| `WORKFLOW_RETRY_BACKOFF_MAX` | seconds | 300 |
 
-`StaleTimeout` must be comfortably larger than the slowest expected step
-duration, otherwise a second worker may pick up a job whose first worker is
-still legitimately running.
+`config.validate()` rejects `WORKFLOW_STALE_TIMEOUT × 60 <= WORKFLOW_STEP_TIMEOUT`
+and a retry cap below the base backoff.
 
 ---
 
@@ -395,11 +427,19 @@ direct SQL:
 SELECT id, workflow_name, trace_id, current_step, retry_count, last_error, updated_at
 FROM workflow_job WHERE status = 'failed' ORDER BY updated_at DESC;
 
--- stuck in processing longer than StaleTimeout allows
-SELECT id, workflow_name, trace_id, current_step, locked_at
+-- claimed but not renewed: the worker is running or is dead
+SELECT id, workflow_name, trace_id, current_step, locked_at, lock_version
 FROM workflow_job WHERE status = 'processing'
   AND locked_at < now() - interval '5 minutes' ORDER BY locked_at ASC;
+
+-- waiting on a retry backoff
+SELECT id, workflow_name, trace_id, current_step, retry_count, next_attempt_at, last_error
+FROM workflow_job WHERE status = 'waiting' AND next_attempt_at > now()
+ORDER BY next_attempt_at ASC;
 ```
+
+`worker` logs acquire failures at `Error` with a `consecutive_failures` counter
+and logs recovery, so a database or schema problem is visible without SQL.
 
 ---
 
@@ -425,12 +465,12 @@ Keep steps idempotent — re-execution is normal (retry + stale reclaim).
 ## Non-goals (deliberately not implemented)
 
 - Parallel steps, saga rollback, compensation
-- Delayed/backoff retry (poll interval is the retry delay)
 - Priority queue, cron, distributed workers
 - Event bus, CQRS, reflection, dependency-injection framework
 - Dead-letter table / alerting (query the table directly)
 - Workflow definition versioning / payload schema migration
 - A separate stale-job reaper process (stale reclaim is inline)
+- A requeue API for `failed` jobs (update the row directly)
 - Steps writing to `workflow_job` directly (Executor only)
 
 ## Design rules
@@ -440,7 +480,11 @@ Keep steps idempotent — re-execution is normal (retry + stale reclaim).
 - **Workflow never owns a transaction** — every domain service manages its own.
 - **The workflow engine never accesses another module's storage** — only
   through services/interfaces.
-- **Every step must be idempotent** (retry + stale reclaim can run the same
-  step twice for the same job).
+- **Every step must be idempotent** (retry, timeout abandonment and stale
+  reclaim can run the same step more than once for the same job).
+- **Every outcome write is fenced** by `lock_version`; a lost claim discards
+  its result instead of overwriting the new owner's state.
+- **Retry is scheduled, not immediate** — `next_attempt_at` is part of the
+  contract between the executor and the acquire query.
 - **Payload is mutable execution state**, persisted only on step success,
   atomically with the step advance.
