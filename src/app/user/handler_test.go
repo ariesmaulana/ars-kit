@@ -6,12 +6,17 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ariesmaulana/ars-kit/src/app/permission"
 	"github.com/ariesmaulana/ars-kit/src/app/user"
 	"github.com/ariesmaulana/ars-kit/src/app/user/userfakes"
 	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -74,18 +79,16 @@ func decodeJSON(t *testing.T, rec *httptest.ResponseRecorder, dst interface{}) {
 func TestHandlerRegister_SuccessMapsUserDTO(t *testing.T) {
 	e, fake := newHandlerSetup()
 
-	access, refresh := tokenPair(42)
 	now := time.Now().Truncate(time.Second)
 	fake.RegisterReturns(&user.RegisterOutput{
-		Success:      true,
-		Message:      "User registered successfully",
-		AccessToken:  access,
-		RefreshToken: refresh,
+		Success: true,
+		Message: "User registered successfully",
 		User: user.User{
 			Id:        42,
 			Username:  "alice",
 			Email:     "alice@example.com",
 			FullName:  "Alice Smith",
+			Status:    user.UserStatusActive,
 			CreatedAt: now,
 			UpdatedAt: now,
 		},
@@ -95,7 +98,7 @@ func TestHandlerRegister_SuccessMapsUserDTO(t *testing.T) {
 		"username":  "alice",
 		"email":     "alice@example.com",
 		"full_name": "Alice Smith",
-		"password":  "secret123",
+		"password":  "secret123456",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/register", body)
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
@@ -108,15 +111,15 @@ func TestHandlerRegister_SuccessMapsUserDTO(t *testing.T) {
 	decodeJSON(t, rec, &resp)
 
 	assert.True(t, resp.Success)
-	assert.Equal(t, access, resp.Token)
-	assert.Equal(t, refresh, resp.RefreshToken)
+	assert.Empty(t, resp.Token)
+	assert.Empty(t, resp.RefreshToken)
 	assert.Equal(t, 42, resp.User.Id)
 	assert.Equal(t, "alice", resp.User.Username)
 	assert.Equal(t, "alice@example.com", resp.User.Email)
 	assert.Equal(t, "Alice Smith", resp.User.FullName)
 
-	// The refresh token is delivered as an HTTP-only cookie too.
-	assert.Len(t, rec.Result().Cookies(), 2)
+	// No auth cookies are issued until the user verifies email and logs in.
+	assert.Empty(t, rec.Result().Cookies())
 }
 
 func TestHandlerRegister_ServiceFailReturns400(t *testing.T) {
@@ -911,6 +914,291 @@ func TestHandlerUploadAvatar_NoFileReturns400(t *testing.T) {
 	e.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestHandlerUploadAvatar_BodyLimitAllows1_5MBAndRejectsOver3MB(t *testing.T) {
+	e := echo.New()
+	e.Use(middleware.BodyLimitWithConfig(middleware.BodyLimitConfig{
+		Limit: "1M",
+		Skipper: func(c echo.Context) bool {
+			return c.Request().Method == http.MethodPut && c.Request().URL.Path == "/api/v1/users/profile/avatar"
+		},
+	}))
+	fake := &userfakes.ServiceFake{}
+	fake.UploadAvatarReturns(&user.UploadAvatarOutput{
+		Success: true,
+		Message: "Avatar upload accepted",
+	})
+	jwtService := user.NewJWTService(handlerJWTConfig)
+	h := user.NewHandler(fake, jwtService)
+	h.RegisterRoutes(e.Group("/api/v1"))
+
+	rows := []struct {
+		name       string
+		sizeBytes  int
+		wantStatus int
+	}{
+		{"accepts 1.5MB upload under 3M route limit", 1500 * 1024, http.StatusAccepted},
+		{"rejects >3MB upload with 413", 3*1024*1024 + 4096, http.StatusRequestEntityTooLarge},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			fw, err := mw.CreateFormFile("avatar", "photo.jpg")
+			require.NoError(t, err)
+			_, err = fw.Write(bytes.Repeat([]byte{0xff}, row.sizeBytes))
+			require.NoError(t, err)
+			require.NoError(t, mw.Close())
+
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/users/profile/avatar", &buf)
+			req.Header.Set(echo.HeaderContentType, mw.FormDataContentType())
+			req.Header.Set(echo.HeaderAuthorization, bearerToken(7))
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			assert.Equal(t, row.wantStatus, rec.Code)
+		})
+	}
+}
+
+// ──────────────────────────────────────────────────────────────
+// GET /api/v1/users/profile/avatar
+// ──────────────────────────────────────────────────────────────
+
+func TestHandlerGetAvatar(t *testing.T) {
+	t.Run("serves local file with 200", func(t *testing.T) {
+		e, fake := newHandlerSetup()
+		dir := t.TempDir()
+		imgPath := filepath.Join(dir, "avatar.jpg")
+		imgBytes := []byte{0xff, 0xd8, 0xff, 0xd9}
+		require.NoError(t, os.WriteFile(imgPath, imgBytes, 0o644))
+
+		fake.GetAvatarReturns(&user.GetAvatarOutput{
+			Success:   true,
+			Message:   "Avatar retrieved successfully",
+			AvatarKey: "avatar.jpg",
+			LocalPath: imgPath,
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users/profile/avatar", nil)
+		req.Header.Set(echo.HeaderAuthorization, bearerToken(7))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, imgBytes, rec.Body.Bytes())
+	})
+
+	t.Run("redirects with 307 for presigned URL", func(t *testing.T) {
+		e, fake := newHandlerSetup()
+		fake.GetAvatarReturns(&user.GetAvatarOutput{
+			Success:   true,
+			Message:   "Avatar retrieved successfully",
+			AvatarKey: "avatar.jpg",
+			URL:       "https://cdn.example.com/presigned.jpg",
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users/profile/avatar", nil)
+		req.Header.Set(echo.HeaderAuthorization, bearerToken(7))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusTemporaryRedirect, rec.Code)
+		assert.Equal(t, "https://cdn.example.com/presigned.jpg", rec.Header().Get("Location"))
+	})
+
+	t.Run("returns 404 when ErrorCodeNotFound", func(t *testing.T) {
+		e, fake := newHandlerSetup()
+		fake.GetAvatarReturns(&user.GetAvatarOutput{
+			Success:   false,
+			Message:   "Avatar not found",
+			ErrorCode: user.ErrorCodeNotFound,
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users/profile/avatar", nil)
+		req.Header.Set(echo.HeaderAuthorization, bearerToken(7))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+	})
+}
+
+// ──────────────────────────────────────────────────────────────
+// Admin endpoints: 404 mapping, TotalPages, DTO fields
+// ──────────────────────────────────────────────────────────────
+
+func TestHandlerAdmin_NotFoundAndPagination(t *testing.T) {
+	t.Run("GetUser returns 404 on ErrorCodeNotFound", func(t *testing.T) {
+		e, fake := newHandlerSetup()
+		fake.GetUserReturns(&user.GetUserOutput{
+			Success:   false,
+			Message:   "User not found",
+			ErrorCode: user.ErrorCodeNotFound,
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users/999", nil)
+		req.Header.Set(echo.HeaderAuthorization, bearerToken(1))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+	})
+
+	t.Run("UpdateUserStatus returns 404 on ErrorCodeNotFound", func(t *testing.T) {
+		e, fake := newHandlerSetup()
+		fake.UpdateUserStatusReturns(&user.UpdateUserStatusOutput{
+			Success:   false,
+			Message:   "User not found",
+			ErrorCode: user.ErrorCodeNotFound,
+		})
+
+		body := jsonBody(t, map[string]string{"status": "suspended"})
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/users/999/status", body)
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		req.Header.Set(echo.HeaderAuthorization, bearerToken(1))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+	})
+
+	t.Run("ListUsers computes TotalPages and populates admin DTO fields", func(t *testing.T) {
+		e, fake := newHandlerSetup()
+		now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+		fake.ListUsersReturns(&user.ListUsersOutput{
+			Success: true,
+			Message: "Users retrieved successfully",
+			Page:    1,
+			Size:    10,
+			Total:   25,
+			Users: []user.User{
+				{
+					Id:              5,
+					Username:        "alice",
+					Email:           "alice@example.com",
+					FullName:        "Alice",
+					Status:          user.UserStatusSuspended,
+					EmailVerifiedAt: &now,
+					LastLoginAt:     &now,
+					CreatedAt:       now,
+					UpdatedAt:       now,
+				},
+			},
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/users?page=1&size=10", nil)
+		req.Header.Set(echo.HeaderAuthorization, bearerToken(1))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		var resp user.UserListResponse
+		decodeJSON(t, rec, &resp)
+		assert.Equal(t, 1, resp.Pagination.Page)
+		assert.Equal(t, 10, resp.Pagination.PageSize)
+		assert.Equal(t, 25, resp.Pagination.Total)
+		assert.Equal(t, 3, resp.Pagination.TotalPages)
+		require.Len(t, resp.Data, 1)
+		assert.Equal(t, user.UserStatusSuspended, resp.Data[0].Status)
+		require.NotNil(t, resp.Data[0].EmailVerifiedAt)
+		require.NotNil(t, resp.Data[0].LastLoginAt)
+	})
+}
+
+func TestHandlerUpdateProfileAndRBACReads(t *testing.T) {
+	t.Run("PUT /profile table scenarios", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			body       string
+			stubOut    *user.UpdateProfileOutput
+			wantStatus int
+		}{
+			{
+				name:       "updates full_name with 200",
+				body:       `{"full_name":"Jane Updated"}`,
+				stubOut:    &user.UpdateProfileOutput{Success: true, Message: "Profile updated successfully", User: user.User{Id: 7, Username: "jane", FullName: "Jane Updated"}},
+				wantStatus: http.StatusOK,
+			},
+			{
+				name:       "forbidden maps to 403",
+				body:       `{"full_name":"Jane Updated"}`,
+				stubOut:    &user.UpdateProfileOutput{Success: false, Message: "denied", ErrorCode: user.ErrorCodeForbidden},
+				wantStatus: http.StatusForbidden,
+			},
+			{
+				name:       "invalid JSON maps to 400",
+				body:       `{invalid`,
+				wantStatus: http.StatusBadRequest,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e, fake := newHandlerSetup()
+				if tc.stubOut != nil {
+					fake.UpdateProfileReturns(tc.stubOut)
+				}
+				req := httptest.NewRequest(http.MethodPut, "/api/v1/users/profile", strings.NewReader(tc.body))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				req.Header.Set(echo.HeaderAuthorization, bearerToken(7))
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+				assert.Equal(t, tc.wantStatus, rec.Code)
+			})
+		}
+	})
+
+	t.Run("GET RBAC read routes", func(t *testing.T) {
+		now := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+		e, fake := newHandlerSetup()
+		fake.ListRolesReturns(&user.ListRolesOutput{
+			Success: true,
+			Message: "Roles retrieved successfully",
+			Roles:   []permission.Role{{Id: 1, Name: "member", Permissions: []string{"default"}, CreatedAt: now}},
+		})
+		fake.ListPermissionsReturns(&user.ListPermissionsOutput{
+			Success:     true,
+			Message:     "Permissions retrieved successfully",
+			Permissions: []string{"default", "user:profile_update"},
+		})
+		fake.GetUserRolesReturns(&user.GetUserRolesOutput{
+			Success: true,
+			Message: "User roles retrieved successfully",
+			Roles:   []string{"member"},
+		})
+		fake.ListPermissionAuditReturns(&user.ListPermissionAuditOutput{
+			Success: true,
+			Message: "Permission audit retrieved successfully",
+			Entries: []permission.PermissionAudit{{Id: 1, TargetId: 5, Permission: "member", Action: "grant", CreatedAt: now}},
+			Total:   21,
+			Page:    1,
+			Size:    20,
+		})
+
+		for _, tc := range []struct {
+			name       string
+			target     string
+			wantStatus int
+		}{
+			{name: "list roles", target: "/api/v1/users/roles", wantStatus: http.StatusOK},
+			{name: "list permissions", target: "/api/v1/users/permissions", wantStatus: http.StatusOK},
+			{name: "get user roles", target: "/api/v1/users/5/roles", wantStatus: http.StatusOK},
+			{name: "invalid user id on user roles", target: "/api/v1/users/abc/roles", wantStatus: http.StatusBadRequest},
+			{name: "list permission audit", target: "/api/v1/users/audit/permissions?page=1&size=20&target_id=5", wantStatus: http.StatusOK},
+			{name: "invalid target_id on audit", target: "/api/v1/users/audit/permissions?target_id=abc", wantStatus: http.StatusBadRequest},
+			{name: "invalid actor_id on audit", target: "/api/v1/users/audit/permissions?actor_id=abc", wantStatus: http.StatusBadRequest},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+				req.Header.Set(echo.HeaderAuthorization, bearerToken(1))
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, req)
+				assert.Equal(t, tc.wantStatus, rec.Code)
+			})
+		}
+	})
 }
 
 func strPtr(s string) *string { return &s }

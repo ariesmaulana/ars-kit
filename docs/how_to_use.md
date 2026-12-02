@@ -96,12 +96,13 @@ make worker
 # or: go run src/main.go worker
 ```
 
-Run one worker process per machine/environment. A worker and the server can
-share one binary (same `buildApp` wiring) — start two processes:
+Run one worker process per machine/environment. A worker, HTTP server, and
+retention prune command share one binary (same `buildApp` wiring):
 
 ```bash
 ./bin/ars-kit serve
 ./bin/ars-kit worker
+./bin/ars-kit prune    # or: make prune
 ```
 
 Worker behavior is tuned in `.env`:
@@ -131,6 +132,7 @@ Worker behavior is tuned in `.env`:
 | `DB_PASS` | yes | |
 | `DB_NAME` | yes | database must already exist (e.g. `CREATE DATABASE ars_kit;`) |
 | `DB_SCHEMA` | no | defaults to `public` |
+| `DB_SSLMODE` | no | PostgreSQL SSL mode (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`; default `disable`) |
 | `DB_MAX_CONNS` / `DB_MIN_CONNS` | no | pool sizing (defaults 25 / 5) |
 | `DB_MAX_CONN_LIFETIME` / `DB_MAX_CONN_IDLE_TIME` | no | minutes (defaults 60 / 30) |
 
@@ -141,14 +143,30 @@ The workflow engine is PostgreSQL-backed too — no separate queue service.
 | Variable | Required | Notes |
 |---|---|---|
 | `JWT_SECRET` | yes | secret used to sign/verify JWTs. Use a long random value (`openssl rand -base64 32`) and **never** commit it. Changing it invalidates all tokens. |
+| `JWT_ACCESS_EXPIRY_MINUTES` | no | access JWT lifetime in minutes (default `15`) |
+| `JWT_REFRESH_EXPIRY_HOURS` | no | refresh token lifetime in hours (default `168` = 7 days) |
+| `COOKIE_DOMAIN` | no | optional domain for `auth_token` and `refresh_token` cookies |
 | `PORT` | no | HTTP port |
 | `APP_ENV` | no | `production` makes cookies `Secure` and enables prod behavior |
-| `CORS_ALLOW_ORIGIN` | yes* | your frontend origin (`http://localhost:3000` in dev). Do **not** use `*`. |
+| `CORS_ALLOW_ORIGIN` | yes* | comma-separated allowed frontend origins (e.g. `http://localhost:3000`). Do **not** use `*`. |
+| `TRUSTED_PROXY_MODE` | no | client IP extraction mode behind proxies: `direct` (default), `xff`, or `real-ip` |
+| `RETENTION_TOKEN_DAYS` | no | days to retain expired/revoked refresh and email tokens for `prune` (default `30`) |
+| `RETENTION_WORKFLOW_DAYS` | no | days to retain terminal (`done`/`failed`) workflow jobs for `prune` (default `14`) |
 | `APP_URL` | no* | frontend base URL embedded in email links (reset/verify). Defaults to `http://localhost:3000`. |
 | `EMAIL_TOKEN_EXPIRY_HOURS` | no | lifetime of reset/verify tokens (default 24 h) |
 
 \* required for that feature to work end-to-end (CORS for browsers, `APP_URL`
 for usable email links).
+
+### 4.2.1 Health & Readiness Probes
+
+The HTTP server exposes three unauthenticated probe endpoints:
+
+| Endpoint | Behavior |
+|---|---|
+| `GET /live` | Process liveness — always returns `200 OK` (`{"status":"alive"}`) |
+| `GET /ready` | Database readiness (`db.Ping`, 3s timeout) — returns `200 OK` (`{"status":"ready"}`) or `503 Service Unavailable` |
+| `GET /health` | Database readiness alias — returns `200 OK` (`{"status":"ok"}`) or `503 Service Unavailable` |
 
 ### 4.3 Email provider — optional (needed for forgot-password / email verification)
 

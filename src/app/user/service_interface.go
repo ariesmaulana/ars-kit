@@ -4,6 +4,9 @@ import (
 	"context"
 	"io"
 	"time"
+
+	"github.com/ariesmaulana/ars-kit/src/app/permission"
+	"github.com/ariesmaulana/ars-kit/src/app/upload"
 )
 
 // Service defines the interface for user business logic
@@ -50,6 +53,9 @@ type Service interface {
 	// UpdateUsername updates a user's username
 	UpdateUsername(ctx context.Context, input *UpdateUsernameInput) *UpdateUsernameOutput
 
+	// UpdateProfile updates the authenticated user's profile fields (full name).
+	UpdateProfile(ctx context.Context, input *UpdateProfileInput) *UpdateProfileOutput
+
 	// UpdatePassword updates a user's password
 	UpdatePassword(ctx context.Context, input *UpdatePasswordInput) *UpdatePasswordOutput
 
@@ -91,6 +97,22 @@ type Service interface {
 	// and enqueues the avatar_upload workflow. Async: success means the
 	// upload was accepted, not stored.
 	UploadAvatar(ctx context.Context, input *UploadAvatarInput) *UploadAvatarOutput
+
+	// GetAvatar resolves the authenticated user's avatar either to a local
+	// filesystem path or a presigned object-storage URL.
+	GetAvatar(ctx context.Context, input *GetAvatarInput) *GetAvatarOutput
+
+	// ListRoles lists all RBAC roles and their permissions (admin). Requires super_user.
+	ListRoles(ctx context.Context, input *ListRolesInput) *ListRolesOutput
+
+	// ListPermissions lists all catalog-registered permissions (admin). Requires super_user.
+	ListPermissions(ctx context.Context, input *ListPermissionsInput) *ListPermissionsOutput
+
+	// GetUserRoles lists role names held by a target user (admin). Requires super_user.
+	GetUserRoles(ctx context.Context, input *GetUserRolesInput) *GetUserRolesOutput
+
+	// ListPermissionAudit lists paginated permission audit log entries (admin). Requires super_user.
+	ListPermissionAudit(ctx context.Context, input *ListPermissionAuditInput) *ListPermissionAuditOutput
 }
 
 // ErrorCode categorizes why an operation failed so adapters can map it to an
@@ -125,8 +147,9 @@ type RegisterInput struct {
 	Password string
 }
 
-// RegisterOutput represents output after user registration
-// On success it also carries the freshly issued access and refresh tokens.
+// RegisterOutput represents output after user registration.
+// Tokens are not issued at registration; the user must verify their email
+// before logging in.
 type RegisterOutput struct {
 	Success      bool
 	Message      string
@@ -202,6 +225,22 @@ type UpdateUsernameInput struct {
 
 // UpdateUsernameOutput represents output after updating username
 type UpdateUsernameOutput struct {
+	Success   bool
+	Message   string
+	TraceId   string
+	ErrorCode ErrorCode
+	User      User
+}
+
+// UpdateProfileInput represents input for updating user profile fields.
+type UpdateProfileInput struct {
+	TraceId  string
+	Id       int
+	FullName string
+}
+
+// UpdateProfileOutput represents output after updating user profile fields.
+type UpdateProfileOutput struct {
 	Success   bool
 	Message   string
 	TraceId   string
@@ -456,6 +495,33 @@ type UploadAvatarOutput struct {
 	ErrorCode ErrorCode
 }
 
+// GetAvatarInput requests the authenticated user's profile avatar.
+type GetAvatarInput struct {
+	TraceId string
+	Id      int
+}
+
+// GetAvatarOutput carries either a local file path (when LocalBaseDir is
+// configured) or a presigned URL (when S3/R2 storage is configured).
+type GetAvatarOutput struct {
+	Success   bool
+	Message   string
+	TraceId   string
+	ErrorCode ErrorCode
+	AvatarKey string
+	URL       string
+	LocalPath string
+}
+
+// AvatarConfig groups the configuration the user service needs for staging,
+// serving, and deleting profile avatars.
+type AvatarConfig struct {
+	StagingDir    string
+	Uploader      upload.Uploader
+	LocalBaseDir  string
+	PresignExpiry time.Duration
+}
+
 // EmailConfig groups the configuration the user service needs for
 // forgot-password and email-verification flows. A zero value is usable: an
 // empty AppURL yields a relative link, and a zero TokenExpiry falls back to
@@ -466,4 +532,73 @@ type EmailConfig struct {
 	AppURL string
 	// TokenExpiry is how long a single-purpose email token stays valid.
 	TokenExpiry time.Duration
+}
+
+// ListRolesInput lists RBAC roles (admin). ActorId must hold super_user.
+type ListRolesInput struct {
+	TraceId string
+	ActorId int
+}
+
+// ListRolesOutput is the admin RBAC roles list result.
+type ListRolesOutput struct {
+	Success   bool
+	Message   string
+	TraceId   string
+	ErrorCode ErrorCode
+	Roles     []permission.Role
+}
+
+// ListPermissionsInput lists catalog permissions (admin). ActorId must hold super_user.
+type ListPermissionsInput struct {
+	TraceId string
+	ActorId int
+}
+
+// ListPermissionsOutput is the admin catalog permissions list result.
+type ListPermissionsOutput struct {
+	Success     bool
+	Message     string
+	TraceId     string
+	ErrorCode   ErrorCode
+	Permissions []string
+}
+
+// GetUserRolesInput fetches roles held by TargetUserId (admin). ActorId must hold super_user.
+type GetUserRolesInput struct {
+	TraceId      string
+	ActorId      int
+	TargetUserId int
+}
+
+// GetUserRolesOutput is the admin user roles result.
+type GetUserRolesOutput struct {
+	Success   bool
+	Message   string
+	TraceId   string
+	ErrorCode ErrorCode
+	Roles     []string
+}
+
+// ListPermissionAuditInput lists paginated permission audit log entries (admin).
+// ActorId must hold super_user.
+type ListPermissionAuditInput struct {
+	TraceId  string
+	ActorId  int
+	Page     int
+	Size     int
+	TargetId *int
+	ActorRef *int
+}
+
+// ListPermissionAuditOutput is the paginated permission audit log result.
+type ListPermissionAuditOutput struct {
+	Success   bool
+	Message   string
+	TraceId   string
+	ErrorCode ErrorCode
+	Entries   []permission.PermissionAudit
+	Total     int
+	Page      int
+	Size      int
 }

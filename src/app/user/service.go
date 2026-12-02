@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,10 +59,9 @@ type service struct {
 	jwtService        *JWTService
 	clockSource       clock.Source
 	emailCfg          EmailConfig
-	// stagingDir is the local directory avatar uploads are spooled to
-	// before the avatar_upload workflow picks them up. The serve and
-	// worker processes must share this filesystem.
-	stagingDir string
+	// avatarCfg holds staging dir, uploader, and local base dir for async
+	// avatar upload, serving, and GDPR cleanup.
+	avatarCfg AvatarConfig
 }
 
 // maxAvatarStagingBytes caps the bytes spooled to the staging dir per
@@ -73,12 +73,20 @@ const maxAvatarStagingBytes = 2 * 1024 * 1024
 const defaultEmailTokenExpiry = 24 * time.Hour
 
 const (
-	minPasswordLength      = 12
-	maxUsernameLength      = 50
-	maxFullNameLength      = 100
-	passwordHistoryDepth   = 5
-	passwordPolicyErrorMsg = "Password must be at least 12 characters long"
+	minPasswordLength          = 12
+	maxPasswordBytes           = 72
+	maxUsernameLength          = 50
+	maxFullNameLength          = 100
+	passwordHistoryDepth       = 5
+	maxListPageSize            = 100
+	defaultAvatarPresignExpiry = 15 * time.Minute
+	passwordPolicyErrorMsg     = "Password must be at least 12 characters long"
+	passwordTooLongErrorMsg    = "Password must be at most 72 bytes long"
 )
+
+// dummyBcryptHash matches bcrypt.DefaultCost so unknown-username Login checks
+// spend comparable hashing time and mitigate timing-based enumeration.
+var dummyBcryptHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
 
 // NewService creates a new user service instance. A zero LoginThrottleConfig
 // falls back to DefaultLoginThrottleConfig so callers that omit the policy
@@ -86,7 +94,7 @@ const (
 // jwtService issues access and refresh tokens; the service persists every
 // refresh token hash it hands out so rotation and revocation are enforced
 // server-side. emailCfg wires the email flows (forgot-password, verification).
-func NewService(storage Storage, permissionService permission.Service, throttle LoginThrottleConfig, jwtService *JWTService, emailCfg EmailConfig, stagingDir string, clockSource ...clock.Source) Service {
+func NewService(storage Storage, permissionService permission.Service, throttle LoginThrottleConfig, jwtService *JWTService, emailCfg EmailConfig, avatarCfg AvatarConfig, clockSource ...clock.Source) Service {
 	if throttle.MaxFailedAttempts <= 0 || throttle.FailedWindow <= 0 || throttle.LockoutDuration <= 0 {
 		throttle = DefaultLoginThrottleConfig()
 	}
@@ -106,7 +114,7 @@ func NewService(storage Storage, permissionService permission.Service, throttle 
 		jwtService:        jwtService,
 		clockSource:       cs,
 		emailCfg:          emailCfg,
-		stagingDir:        stagingDir,
+		avatarCfg:         avatarCfg,
 	}
 }
 
@@ -204,37 +212,16 @@ func (s *service) Register(ctx context.Context, input *RegisterInput) *RegisterO
 		return resp
 	}
 
-	// A fresh account starts at token_version 0. Issue the access + refresh
-	// pair and persist the refresh token hash in the same transaction.
-	tokenVersion, err := db.GetUserTokenVersion(ctx, insertedId)
-	if err != nil {
-		log.Err(err).Str("traceId", input.TraceId).Msg("failed to get token version")
-		resp.Message = "Failed to register user"
-		resp.ErrorCode = ErrorCodeInternal
-		return resp
-	}
-
-	accessToken, refreshToken, err := s.issueTokenPair(ctx, db, tokenVersion, data)
-	if err != nil {
-		log.Err(err).Str("traceId", input.TraceId).Msg("failed to issue token pair")
-		resp.Message = "Failed to register user"
-		resp.ErrorCode = ErrorCodeInternal
-		return resp
-	}
-	resp.AccessToken = accessToken
-	resp.RefreshToken = refreshToken
-
 	// Create the email-verification token in the same transaction so the
 	// account and its verification token commit atomically. Without this,
 	// Register creates an account that can never receive its verification
-	// email (login is blocked until email_verified_at is set).
+	// email (login is blocked until email_verified_at is set). Tokens are NOT
+	// issued here: the user must verify their email and log in first.
 	verifyToken, err := s.generateAndStoreToken(ctx, db, insertedId, EmailTokenPurposeEmailVerification)
 	if err != nil {
 		log.Err(err).Str("traceId", input.TraceId).Msg("failed to create verification token")
 		resp.Message = "Failed to register user"
 		resp.ErrorCode = ErrorCodeInternal
-		resp.AccessToken = ""
-		resp.RefreshToken = ""
 		return resp
 	}
 
@@ -244,6 +231,25 @@ func (s *service) Register(ctx context.Context, input *RegisterInput) *RegisterO
 		resp.Message = "Failed to register user"
 		resp.ErrorCode = ErrorCodeInternal
 		return resp
+	}
+
+	// Assign the default 'member' role so self-registered users have their
+	// baseline self-service permissions out of the box. Best-effort: the user
+	// row is already committed so an error here is logged without failing the
+	// registration.
+	if s.permissionService != nil {
+		roleOut := s.permissionService.AssignRole(context.WithoutCancel(ctx), &permission.AssignRoleInput{
+			TraceId:  input.TraceId,
+			UserID:   insertedId,
+			RoleName: permission.RoleMember,
+			ActorId:  0,
+		})
+		if roleOut == nil || !roleOut.Success {
+			log.Warn().
+				Str("traceId", input.TraceId).
+				Int("userId", insertedId).
+				Msg("failed to assign default member role on registration")
+		}
 	}
 
 	// Queue the verification email for delivery by the send_email workflow
@@ -309,6 +315,10 @@ func validateRegisterInput(input *RegisterInput) string {
 		log.Warn().Msg("Password too short")
 		return passwordPolicyErrorMsg
 	}
+	if len(input.Password) > maxPasswordBytes {
+		log.Warn().Msg("Password too long")
+		return passwordTooLongErrorMsg
+	}
 	if input.FullName == "" {
 		log.Warn().Msg("FullName empty")
 		return "FullName is mandatory"
@@ -360,31 +370,13 @@ func (s *service) Login(ctx context.Context, input *LoginInput) *LoginOutput {
 	// Get user by username
 	user, err := db.GetUserByUsername(ctx, input.Username)
 	if err != nil {
+		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(input.Password))
 		log.Info().
 			Str("traceId", input.TraceId).
 			Str("username", input.Username).
 			Msg("User not found")
 		resp.Message = "Invalid username or password"
 		resp.ErrorCode = ErrorCodeUnauthorized
-		return resp
-	}
-	if user.Status != UserStatusActive {
-		log.Info().
-			Str("traceId", input.TraceId).
-			Str("username", input.Username).
-			Str("status", string(user.Status)).
-			Msg("Login blocked: account disabled")
-		resp.Message = "Account disabled"
-		resp.ErrorCode = ErrorCodeUnauthorized
-		return resp
-	}
-	if user.EmailVerifiedAt == nil {
-		log.Info().
-			Str("traceId", input.TraceId).
-			Str("username", input.Username).
-			Msg("Login blocked: email not verified")
-		resp.Message = "Email not verified"
-		resp.ErrorCode = ErrorCodeForbidden
 		return resp
 	}
 
@@ -443,7 +435,8 @@ func (s *service) Login(ctx context.Context, input *LoginInput) *LoginOutput {
 		return resp
 	}
 
-	// Verify password
+	// Verify password before revealing account status or email-verification state,
+	// so wrong-password probes cannot enumerate disabled or unverified accounts.
 	err = bcrypt.CompareHashAndPassword([]byte(storedPassword), []byte(input.Password))
 	if err != nil {
 		// Persist the failure (and lock the account when the threshold is hit)
@@ -471,6 +464,26 @@ func (s *service) Login(ctx context.Context, input *LoginInput) *LoginOutput {
 		}
 		resp.Message = "Invalid username or password"
 		resp.ErrorCode = ErrorCodeUnauthorized
+		return resp
+	}
+
+	if user.Status != UserStatusActive {
+		log.Info().
+			Str("traceId", input.TraceId).
+			Str("username", input.Username).
+			Str("status", string(user.Status)).
+			Msg("Login blocked: account disabled")
+		resp.Message = "Account disabled"
+		resp.ErrorCode = ErrorCodeUnauthorized
+		return resp
+	}
+	if user.EmailVerifiedAt == nil {
+		log.Info().
+			Str("traceId", input.TraceId).
+			Str("username", input.Username).
+			Msg("Login blocked: email not verified")
+		resp.Message = "Email not verified"
+		resp.ErrorCode = ErrorCodeForbidden
 		return resp
 	}
 
@@ -604,10 +617,23 @@ func (s *service) Refresh(ctx context.Context, input *RefreshInput) *RefreshOutp
 	}
 
 	if rt.RevokedAt != nil {
-		log.Info().
+		// Presenting an already-revoked token signals suspected token theft or
+		// replay. Invalidate the entire user session family immediately.
+		if _, _, lockErr := db.LockUserById(ctx, rt.UserId); lockErr != nil {
+			log.Err(lockErr).Str("traceId", input.TraceId).Int("userId", rt.UserId).Msg("Failed to lock user on refresh token reuse")
+		} else if bumpErr := db.BumpUserTokenVersion(ctx, rt.UserId); bumpErr != nil {
+			log.Err(bumpErr).Str("traceId", input.TraceId).Int("userId", rt.UserId).Msg("Failed to bump token version on refresh token reuse")
+		} else if revokeErr := db.RevokeAllUserRefreshTokens(ctx, rt.UserId); revokeErr != nil {
+			log.Err(revokeErr).Str("traceId", input.TraceId).Int("userId", rt.UserId).Msg("Failed to revoke all refresh tokens on reuse")
+		} else if commitErr := db.Commit(); commitErr != nil {
+			log.Err(commitErr).Str("traceId", input.TraceId).Int("userId", rt.UserId).Msg("Failed to commit session revocation on refresh token reuse")
+		}
+
+		log.Warn().
 			Str("traceId", input.TraceId).
+			Int("userId", rt.UserId).
 			Int("refreshTokenId", rt.Id).
-			Msg("Refresh token already revoked")
+			Msg("Refresh token reuse detected; revoked all user sessions")
 		resp.Message = "Invalid or expired refresh token"
 		resp.ErrorCode = ErrorCodeUnauthorized
 		return resp
@@ -813,6 +839,8 @@ func (s *service) hasPermission(ctx context.Context, traceId string, userID int,
 func (s *service) UpdateUsername(ctx context.Context, input *UpdateUsernameInput) *UpdateUsernameOutput {
 	resp := &UpdateUsernameOutput{TraceId: input.TraceId}
 
+	input.NewUsername = strings.TrimSpace(input.NewUsername)
+
 	// Validate input
 	if input.NewUsername == "" {
 		log.Warn().Msg("New username empty")
@@ -824,6 +852,13 @@ func (s *service) UpdateUsername(ctx context.Context, input *UpdateUsernameInput
 	if len(input.NewUsername) < 5 {
 		log.Warn().Msg("New username too short")
 		resp.Message = "Username must be at least 5 characters long"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	if len(input.NewUsername) > maxUsernameLength {
+		log.Warn().Msg("New username too long")
+		resp.Message = "Username must be at most 50 characters long"
 		resp.ErrorCode = ErrorCodeValidation
 		return resp
 	}
@@ -912,6 +947,96 @@ func (s *service) UpdateUsername(ctx context.Context, input *UpdateUsernameInput
 	return resp
 }
 
+// UpdateProfile updates the authenticated user's profile fields (full name).
+func (s *service) UpdateProfile(ctx context.Context, input *UpdateProfileInput) *UpdateProfileOutput {
+	resp := &UpdateProfileOutput{TraceId: input.TraceId}
+
+	if input.TraceId == "" {
+		log.Warn().Msg("TraceId empty")
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.Id == 0 {
+		log.Warn().Msg("User ID empty")
+		resp.Message = "User ID is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	input.FullName = strings.TrimSpace(input.FullName)
+	if input.FullName == "" {
+		log.Warn().Msg("FullName empty")
+		resp.Message = "FullName is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if len(input.FullName) > maxFullNameLength {
+		log.Warn().Msg("FullName too long")
+		resp.Message = "FullName must be at most 100 characters long"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	if !s.hasPermission(ctx, input.TraceId, input.Id, PermissionUpdateProfile) {
+		resp.Message = "Unauthorized: you do not have permission to update profile"
+		resp.ErrorCode = ErrorCodeForbidden
+		return resp
+	}
+
+	db, err := s.storage.BeginTx(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("Failed to begin transaction")
+		resp.Message = "Failed to update profile"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	defer db.Rollback()
+
+	_, errType, err := db.LockUserById(ctx, input.Id)
+	if err != nil {
+		if errType == ErrTypeNotFound {
+			log.Info().Str("traceId", input.TraceId).Int("id", input.Id).Msg("User not found")
+			resp.Message = "User not found"
+			resp.ErrorCode = ErrorCodeNotFound
+			return resp
+		}
+		log.Err(err).Str("traceId", input.TraceId).Msg("Failed to lock user")
+		resp.Message = "Failed to update profile"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	if err := db.UpdateFullName(ctx, input.Id, input.FullName); err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("Failed to update profile")
+		resp.Message = "Failed to update profile"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	data, err := db.GetUserById(ctx, input.Id)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("Failed to get updated user")
+		resp.Message = "Failed to update profile"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	if err := db.Commit(); err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("Failed to commit")
+		resp.Message = "Failed to update profile"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	log.Info().Str("traceId", input.TraceId).Int("id", input.Id).Msg("Profile updated successfully")
+
+	resp.Success = true
+	resp.Message = "Profile updated successfully"
+	resp.User = data
+	return resp
+}
+
 // UpdatePassword updates a user's password
 // rotatePassword hashes the new password, persists it, records it in
 // password history, bumps the user's token version, and revokes all refresh
@@ -958,6 +1083,12 @@ func (s *service) UpdatePassword(ctx context.Context, input *UpdatePasswordInput
 	if len(input.NewPassword) < minPasswordLength {
 		log.Warn().Msg("New password too short")
 		resp.Message = passwordPolicyErrorMsg
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if len(input.NewPassword) > maxPasswordBytes {
+		log.Warn().Msg("New password too long")
+		resp.Message = passwordTooLongErrorMsg
 		resp.ErrorCode = ErrorCodeValidation
 		return resp
 	}
@@ -1095,12 +1226,34 @@ func (s *service) GetProfileById(ctx context.Context, input *GetProfileByIdInput
 	return resp
 }
 
+var allowedAvatarExtMIME = map[string]string{
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".png":  "image/png",
+	".webp": "image/webp",
+}
+
+func validateAvatarFilename(name string) error {
+	if strings.ContainsRune(name, 0) || strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, `\`) {
+		return fmt.Errorf("invalid avatar filename")
+	}
+	return nil
+}
+
+func validateAvatarKey(key string) error {
+	if key == "" || strings.ContainsRune(key, 0) || strings.HasPrefix(key, "/") || strings.Contains(key, "..") || strings.Contains(key, `\`) {
+		return fmt.Errorf("Invalid avatar key")
+	}
+	return nil
+}
+
 // UploadAvatar accepts a profile photo for the authenticated user and hands
 // it to the avatar_upload workflow. The request path only validates the
-// input, spools the bytes to a local staging file, and enqueues the job —
-// the slow object-store PUT, the users.avatar_key write, and the old-avatar
-// cleanup all happen in the worker (UploadFile → Cleanup steps). The caller
-// gets 202 semantics: success here means "accepted", not "stored".
+// input (including permission, filename, size, and MIME sniff), spools the
+// bytes to a local staging file, and enqueues the job — the slow object-store
+// PUT, the users.avatar_key write, and the old-avatar cleanup all happen in the
+// worker (UploadFile → Cleanup steps). The caller gets 202 semantics: success
+// here means "accepted", not "stored".
 func (s *service) UploadAvatar(ctx context.Context, input *UploadAvatarInput) *UploadAvatarOutput {
 	resp := &UploadAvatarOutput{TraceId: input.TraceId}
 
@@ -1125,6 +1278,21 @@ func (s *service) UploadAvatar(ctx context.Context, input *UploadAvatarInput) *U
 	if strings.TrimSpace(input.Filename) == "" {
 		log.Warn().Msg("Filename empty")
 		resp.Message = "avatar filename is required"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if !s.hasPermission(ctx, input.TraceId, input.Id, PermissionUpdateProfile) {
+		resp.Message = "Unauthorized: you do not have permission to update profile"
+		resp.ErrorCode = ErrorCodeForbidden
+		return resp
+	}
+	if err := validateAvatarFilename(input.Filename); err != nil {
+		resp.Message = err.Error()
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.SizeHint > maxAvatarStagingBytes {
+		resp.Message = "avatar must be ≤ 2MB"
 		resp.ErrorCode = ErrorCodeValidation
 		return resp
 	}
@@ -1170,8 +1338,8 @@ func (s *service) UploadAvatar(ctx context.Context, input *UploadAvatarInput) *U
 	}
 
 	// Spool the multipart bytes to a staging file. Local disk is fast;
-	// the size cap rejects abusive bodies before they reach the queue.
-	stagedPath, err := s.stageAvatar(input.TraceId, key, input.Reader)
+	// the size cap and MIME sniff reject invalid bodies before they reach the queue.
+	stagedPath, err := s.stageAvatar(input.TraceId, key, ext, input.Reader)
 	if err != nil {
 		log.Err(err).Str("traceId", input.TraceId).Msg("Failed to stage avatar file")
 		resp.Message = err.Error()
@@ -1204,33 +1372,146 @@ func (s *service) UploadAvatar(ctx context.Context, input *UploadAvatarInput) *U
 }
 
 // stageAvatar copies the request body to stagingDir/<traceId>/<key>,
-// enforcing the avatar size cap. The returned path is absolute. On failure
-// the whole trace dir is removed so rejected uploads leave nothing behind.
-func (s *service) stageAvatar(traceId, key string, r io.Reader) (string, error) {
-	if strings.TrimSpace(s.stagingDir) == "" {
+// enforcing the avatar size cap and strict MIME/extension match before
+// writing to disk. On failure the trace dir is removed.
+func (s *service) stageAvatar(traceId, key, ext string, r io.Reader) (string, error) {
+	if strings.TrimSpace(s.avatarCfg.StagingDir) == "" {
 		return "", fmt.Errorf("avatar staging is not configured")
 	}
-	dir := filepath.Join(s.stagingDir, traceId)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("failed to stage avatar file")
-	}
-	stagedPath := filepath.Join(dir, key)
 
 	limited := io.LimitReader(r, maxAvatarStagingBytes+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
-		_ = os.RemoveAll(dir)
 		return "", fmt.Errorf("failed to stage avatar file")
 	}
 	if int64(len(data)) > maxAvatarStagingBytes {
-		_ = os.RemoveAll(dir)
 		return "", fmt.Errorf("avatar must be ≤ 2MB")
 	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("avatar file is empty")
+	}
+
+	expectedMIME, knownExt := allowedAvatarExtMIME[ext]
+	sniffLen := len(data)
+	if sniffLen > 512 {
+		sniffLen = 512
+	}
+	sniffed := strings.ToLower(strings.TrimSpace(strings.SplitN(http.DetectContentType(data[:sniffLen]), ";", 2)[0]))
+	if !knownExt || sniffed != expectedMIME {
+		return "", fmt.Errorf("unsupported image type — use jpeg/png/webp")
+	}
+
+	dir := filepath.Join(s.avatarCfg.StagingDir, traceId)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("failed to stage avatar file")
+	}
+	stagedPath := filepath.Join(dir, key)
 	if err := os.WriteFile(stagedPath, data, 0o644); err != nil {
 		_ = os.RemoveAll(dir)
 		return "", fmt.Errorf("failed to stage avatar file")
 	}
 	return stagedPath, nil
+}
+
+// GetAvatar resolves the authenticated user's profile avatar to either a local
+// file path or a presigned object-storage URL.
+func (s *service) GetAvatar(ctx context.Context, input *GetAvatarInput) *GetAvatarOutput {
+	resp := &GetAvatarOutput{TraceId: input.TraceId}
+
+	if input.TraceId == "" {
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.Id == 0 {
+		resp.Message = "User ID is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	db, err := s.storage.BeginTx(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("Failed to begin transaction")
+		resp.Message = "Failed to fetch avatar"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	defer db.Rollback()
+
+	u, err := db.GetUserById(ctx, input.Id)
+	if err != nil {
+		log.Info().Str("traceId", input.TraceId).Int("id", input.Id).Msg("User not found")
+		resp.Message = "User not found"
+		resp.ErrorCode = ErrorCodeNotFound
+		return resp
+	}
+	if u.AvatarKey == nil || strings.TrimSpace(*u.AvatarKey) == "" {
+		resp.Message = "Avatar not found"
+		resp.ErrorCode = ErrorCodeNotFound
+		return resp
+	}
+	key := strings.TrimSpace(*u.AvatarKey)
+	if err := validateAvatarKey(key); err != nil {
+		resp.Message = err.Error()
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	if s.avatarCfg.LocalBaseDir != "" {
+		absBase, err := filepath.Abs(s.avatarCfg.LocalBaseDir)
+		if err != nil {
+			log.Err(err).Str("traceId", input.TraceId).Msg("Failed to resolve local avatar dir")
+			resp.Message = "Failed to fetch avatar"
+			resp.ErrorCode = ErrorCodeInternal
+			return resp
+		}
+		absBase = filepath.Clean(absBase)
+		fullPath := filepath.Join(absBase, filepath.FromSlash(key))
+		if !strings.HasPrefix(fullPath, absBase+string(filepath.Separator)) {
+			resp.Message = "Invalid avatar key"
+			resp.ErrorCode = ErrorCodeValidation
+			return resp
+		}
+		if _, err := os.Stat(fullPath); err != nil {
+			if os.IsNotExist(err) {
+				resp.Message = "Avatar file not found"
+				resp.ErrorCode = ErrorCodeNotFound
+				return resp
+			}
+			log.Err(err).Str("traceId", input.TraceId).Msg("Failed to stat local avatar file")
+			resp.Message = "Failed to fetch avatar"
+			resp.ErrorCode = ErrorCodeInternal
+			return resp
+		}
+		resp.Success = true
+		resp.Message = "Avatar retrieved successfully"
+		resp.AvatarKey = key
+		resp.LocalPath = fullPath
+		return resp
+	}
+
+	if s.avatarCfg.Uploader != nil {
+		expiry := s.avatarCfg.PresignExpiry
+		if expiry <= 0 {
+			expiry = defaultAvatarPresignExpiry
+		}
+		url, err := s.avatarCfg.Uploader.PresignedURL(ctx, key, expiry)
+		if err != nil {
+			log.Err(err).Str("traceId", input.TraceId).Str("key", key).Msg("Failed to generate avatar presigned URL")
+			resp.Message = "Failed to generate avatar URL"
+			resp.ErrorCode = ErrorCodeInternal
+			return resp
+		}
+		resp.Success = true
+		resp.Message = "Avatar retrieved successfully"
+		resp.AvatarKey = key
+		resp.URL = url
+		return resp
+	}
+
+	resp.Message = "Avatar storage is not configured"
+	resp.ErrorCode = ErrorCodeInternal
+	return resp
 }
 
 // ListUsers lists users for an admin. The actor must hold the super_user
@@ -1262,6 +1543,9 @@ func (s *service) ListUsers(ctx context.Context, input *ListUsersInput) *ListUse
 	}
 	if size < 1 {
 		size = 10
+	}
+	if size > maxListPageSize {
+		size = maxListPageSize
 	}
 	switch input.Status {
 	case "", UserStatusActive, UserStatusDisabled, UserStatusSuspended:
@@ -1389,7 +1673,7 @@ func (s *service) DeleteUser(ctx context.Context, input *DeleteUserInput) *Delet
 	}
 	defer db.Rollback()
 
-	_, errType, err := db.LockUserById(ctx, input.Id)
+	lockedUser, errType, err := db.LockUserById(ctx, input.Id)
 	if errType == ErrTypeNotFound {
 		log.Info().Str("traceId", input.TraceId).Int("id", input.Id).Msg("User not found; treating delete as successful no-op")
 		resp.Success = true
@@ -1401,6 +1685,11 @@ func (s *service) DeleteUser(ctx context.Context, input *DeleteUserInput) *Delet
 		resp.Message = "Failed to delete user"
 		resp.ErrorCode = ErrorCodeInternal
 		return resp
+	}
+
+	avatarKey := ""
+	if lockedUser.AvatarKey != nil {
+		avatarKey = strings.TrimSpace(*lockedUser.AvatarKey)
 	}
 
 	if err := db.DeleteUser(ctx, input.Id); err != nil {
@@ -1415,6 +1704,32 @@ func (s *service) DeleteUser(ctx context.Context, input *DeleteUserInput) *Delet
 		resp.Message = "Failed to delete user"
 		resp.ErrorCode = ErrorCodeInternal
 		return resp
+	}
+
+	// Cross-domain and object-storage cleanup happen best-effort after the
+	// user row is deleted (no cross-domain FK by design).
+	detachCtx := context.WithoutCancel(ctx)
+	if s.permissionService != nil {
+		roleOut := s.permissionService.RemoveAllUserRoles(detachCtx, &permission.RemoveAllUserRolesInput{
+			TraceId: input.TraceId,
+			UserID:  input.Id,
+			ActorId: input.ActorId,
+		})
+		if roleOut == nil || !roleOut.Success {
+			log.Warn().
+				Str("traceId", input.TraceId).
+				Int("userId", input.Id).
+				Msg("failed to clean up user roles after user deletion")
+		}
+	}
+	if avatarKey != "" && s.avatarCfg.Uploader != nil {
+		if err := s.avatarCfg.Uploader.Delete(detachCtx, avatarKey); err != nil {
+			log.Err(err).
+				Str("traceId", input.TraceId).
+				Int("userId", input.Id).
+				Str("avatarKey", avatarKey).
+				Msg("failed to delete avatar object after user deletion")
+		}
 	}
 
 	log.Info().Str("traceId", input.TraceId).Int("id", input.Id).Msg("User deleted successfully")
@@ -1623,8 +1938,15 @@ func (s *service) UpdateUserStatus(ctx context.Context, input *UpdateUserStatusI
 		return resp
 	}
 
-	// A non-active status must kill existing sessions immediately.
+	// A non-active status must kill existing sessions immediately: revoke all
+	// refresh tokens AND bump token_version so active access JWTs are rejected.
 	if input.Status != UserStatusActive {
+		if err := db.BumpUserTokenVersion(ctx, input.TargetUserId); err != nil {
+			log.Err(err).Str("traceId", input.TraceId).Msg("Failed to bump user token version")
+			resp.Message = "Failed to update user status"
+			resp.ErrorCode = ErrorCodeInternal
+			return resp
+		}
 		if err := db.RevokeAllUserRefreshTokens(ctx, input.TargetUserId); err != nil {
 			log.Err(err).Str("traceId", input.TraceId).Msg("Failed to revoke refresh tokens")
 			resp.Message = "Failed to update user status"
@@ -1746,4 +2068,204 @@ func (s *service) validateRolePermissionInput(traceId string, actorId int, roleN
 		return "Permission is mandatory"
 	}
 	return ""
+}
+
+func mapPermissionErrorCode(code string) ErrorCode {
+	if code == permission.ErrorCodeInternal {
+		return ErrorCodeInternal
+	}
+	return ErrorCodeValidation
+}
+
+// ListRoles lists all RBAC roles and their assigned permissions (admin).
+func (s *service) ListRoles(ctx context.Context, input *ListRolesInput) *ListRolesOutput {
+	resp := &ListRolesOutput{TraceId: input.TraceId}
+	if input.TraceId == "" {
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.ActorId == 0 {
+		resp.Message = "Actor ID is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if !s.hasPermission(ctx, input.TraceId, input.ActorId, PermissionSuperUser) {
+		resp.Message = "Unauthorized: only super user can list roles"
+		resp.ErrorCode = ErrorCodeForbidden
+		return resp
+	}
+	if s.permissionService == nil {
+		resp.Message = "Permission service is not configured"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	out := s.permissionService.ListRoles(ctx, &permission.ListRolesInput{TraceId: input.TraceId})
+	if !out.Success {
+		resp.Message = out.Message
+		resp.ErrorCode = mapPermissionErrorCode(out.ErrorCode)
+		return resp
+	}
+
+	resp.Success = true
+	resp.Message = out.Message
+	resp.Roles = out.Roles
+	return resp
+}
+
+// ListPermissions lists all catalog-registered permissions (admin).
+func (s *service) ListPermissions(ctx context.Context, input *ListPermissionsInput) *ListPermissionsOutput {
+	resp := &ListPermissionsOutput{TraceId: input.TraceId}
+	if input.TraceId == "" {
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.ActorId == 0 {
+		resp.Message = "Actor ID is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if !s.hasPermission(ctx, input.TraceId, input.ActorId, PermissionSuperUser) {
+		resp.Message = "Unauthorized: only super user can list permissions"
+		resp.ErrorCode = ErrorCodeForbidden
+		return resp
+	}
+	if s.permissionService == nil {
+		resp.Message = "Permission service is not configured"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	out := s.permissionService.ListPermissions(ctx, &permission.ListPermissionsInput{TraceId: input.TraceId})
+	if !out.Success {
+		resp.Message = out.Message
+		resp.ErrorCode = mapPermissionErrorCode(out.ErrorCode)
+		return resp
+	}
+
+	resp.Success = true
+	resp.Message = out.Message
+	resp.Permissions = out.Permissions
+	return resp
+}
+
+// GetUserRoles returns the roles assigned to a target user (admin).
+func (s *service) GetUserRoles(ctx context.Context, input *GetUserRolesInput) *GetUserRolesOutput {
+	resp := &GetUserRolesOutput{TraceId: input.TraceId}
+	if input.TraceId == "" {
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.ActorId == 0 {
+		resp.Message = "Actor ID is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.TargetUserId == 0 {
+		resp.Message = "Target user ID is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if !s.hasPermission(ctx, input.TraceId, input.ActorId, PermissionSuperUser) {
+		resp.Message = "Unauthorized: only super user can view user roles"
+		resp.ErrorCode = ErrorCodeForbidden
+		return resp
+	}
+	if s.permissionService == nil {
+		resp.Message = "Permission service is not configured"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	db, err := s.storage.BeginTx(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("Failed to begin transaction")
+		resp.Message = "Failed to get user roles"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	defer db.Rollback()
+
+	if _, err := db.GetUserById(ctx, input.TargetUserId); err != nil {
+		log.Info().Str("traceId", input.TraceId).Int("targetUserId", input.TargetUserId).Msg("User not found")
+		resp.Message = "User not found"
+		resp.ErrorCode = ErrorCodeNotFound
+		return resp
+	}
+	_ = db.Rollback()
+
+	out := s.permissionService.GetUserRoles(ctx, &permission.GetUserRolesInput{
+		TraceId: input.TraceId,
+		UserID:  input.TargetUserId,
+	})
+	if !out.Success {
+		resp.Message = out.Message
+		resp.ErrorCode = mapPermissionErrorCode(out.ErrorCode)
+		return resp
+	}
+
+	resp.Success = true
+	resp.Message = out.Message
+	resp.Roles = out.Roles
+	return resp
+}
+
+// ListPermissionAudit lists paginated permission audit log entries (admin).
+func (s *service) ListPermissionAudit(ctx context.Context, input *ListPermissionAuditInput) *ListPermissionAuditOutput {
+	resp := &ListPermissionAuditOutput{TraceId: input.TraceId}
+	if input.TraceId == "" {
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.ActorId == 0 {
+		resp.Message = "Actor ID is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if !s.hasPermission(ctx, input.TraceId, input.ActorId, PermissionSuperUser) {
+		resp.Message = "Unauthorized: only super user can view permission audit"
+		resp.ErrorCode = ErrorCodeForbidden
+		return resp
+	}
+	if s.permissionService == nil {
+		resp.Message = "Permission service is not configured"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	page, size := input.Page, input.Size
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 {
+		size = 20
+	}
+	if size > maxListPageSize {
+		size = maxListPageSize
+	}
+
+	out := s.permissionService.ListPermissionAudit(ctx, &permission.ListPermissionAuditInput{
+		TraceId:  input.TraceId,
+		Page:     page,
+		Size:     size,
+		TargetId: input.TargetId,
+		ActorId:  input.ActorRef,
+	})
+	if !out.Success {
+		resp.Message = out.Message
+		resp.ErrorCode = mapPermissionErrorCode(out.ErrorCode)
+		return resp
+	}
+
+	resp.Success = true
+	resp.Message = out.Message
+	resp.Entries = out.Entries
+	resp.Total = out.Total
+	resp.Page = out.Page
+	resp.Size = out.Size
+	return resp
 }

@@ -33,6 +33,8 @@ func statusForError(code ErrorCode) int {
 		return http.StatusForbidden
 	case ErrorCodeLocked:
 		return http.StatusTooManyRequests
+	case ErrorCodeNotFound:
+		return http.StatusNotFound
 	case ErrorCodeInternal:
 		return http.StatusInternalServerError
 	default:
@@ -106,9 +108,14 @@ func (h *Handler) RegisterRoutes(g *echo.Group) {
 	protected := users.Group("")
 	protected.Use(h.jwtService.JWTMiddleware())
 	protected.GET("/profile", h.Profile)
+	protected.PUT("/profile", h.UpdateProfile)
 	protected.PUT("/profile/username", h.UpdateUsername)
 	protected.PUT("/profile/password", h.UpdatePassword)
-	protected.PUT("/profile/avatar", h.UploadAvatar)
+	protected.GET("/profile/avatar", h.GetAvatar)
+	protected.PUT("/profile/avatar", h.UploadAvatar, middleware.BodyLimit("3M"))
+	protected.GET("/roles", h.ListRoles)
+	protected.GET("/permissions", h.ListPermissions)
+	protected.GET("/audit/permissions", h.ListPermissionAudit)
 	protected.POST("/roles/assign", h.AssignRole)
 	protected.POST("/roles/unassign", h.UnassignRole)
 	protected.POST("/roles/permissions/grant", h.AssignPermissionToRole)
@@ -117,6 +124,7 @@ func (h *Handler) RegisterRoutes(g *echo.Group) {
 	// Admin routes (super_user-gated inside the service)
 	protected.GET("", h.ListUsers)
 	protected.GET("/:id", h.GetUser)
+	protected.GET("/:id/roles", h.GetUserRoles)
 	protected.PUT("/:id/status", h.UpdateUserStatus)
 	protected.DELETE("/:id", h.DeleteUser)
 }
@@ -128,7 +136,7 @@ type RegisterRequest struct {
 	Username string `json:"username" validate:"required,min=5,max=50"`
 	Email    string `json:"email" validate:"required,email"`
 	FullName string `json:"full_name" validate:"required,max=100"`
-	Password string `json:"password" validate:"required,min=12"`
+	Password string `json:"password" validate:"required,min=12,max=72"`
 }
 
 // LoginRequest represents the HTTP request body for user login
@@ -152,7 +160,7 @@ type ForgotPasswordRequest struct {
 // password using the token emailed by forgot-password.
 type ResetPasswordRequest struct {
 	Token       string `json:"token" validate:"required"`
-	NewPassword string `json:"new_password" validate:"required,min=6"`
+	NewPassword string `json:"new_password" validate:"required,min=12,max=72"`
 }
 
 // SendVerificationRequest represents the HTTP request body for requesting a
@@ -176,13 +184,18 @@ type MessageResponse struct {
 
 // UpdateUsernameRequest represents the HTTP request body for updating username
 type UpdateUsernameRequest struct {
-	NewUsername string `json:"new_username" validate:"required,min=3,max=50"`
+	NewUsername string `json:"new_username" validate:"required,min=5,max=50"`
+}
+
+// UpdateProfileRequest represents the HTTP request body for updating profile fields.
+type UpdateProfileRequest struct {
+	FullName string `json:"full_name" validate:"required,max=100"`
 }
 
 // UpdatePasswordRequest represents the HTTP request body for updating password
 type UpdatePasswordRequest struct {
 	OldPassword string `json:"old_password" validate:"required"`
-	NewPassword string `json:"new_password" validate:"required,min=6"`
+	NewPassword string `json:"new_password" validate:"required,min=12,max=72"`
 }
 
 // UpdateUserStatusRequest represents the HTTP request body for setting a
@@ -193,13 +206,16 @@ type UpdateUserStatusRequest struct {
 
 // UserDTO represents a user in HTTP responses (without password)
 type UserDTO struct {
-	Id        int       `json:"id"`
-	Username  string    `json:"username"`
-	Email     string    `json:"email"`
-	FullName  string    `json:"full_name"`
-	AvatarKey *string   `json:"avatar_key,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Id              int        `json:"id"`
+	Username        string     `json:"username"`
+	Email           string     `json:"email"`
+	FullName        string     `json:"full_name"`
+	Status          UserStatus `json:"status,omitempty"`
+	AvatarKey       *string    `json:"avatar_key,omitempty"`
+	EmailVerifiedAt *time.Time `json:"email_verified_at,omitempty"`
+	LastLoginAt     *time.Time `json:"last_login_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 // PaginationResponse holds pagination metadata for list responses
@@ -236,19 +252,22 @@ type UserResponse struct {
 
 func toUserDTO(user User) UserDTO {
 	return UserDTO{
-		Id:        user.Id,
-		Username:  user.Username,
-		Email:     user.Email,
-		FullName:  user.FullName,
-		AvatarKey: user.AvatarKey,
-		CreatedAt: user.CreatedAt,
-		UpdatedAt: user.UpdatedAt,
+		Id:              user.Id,
+		Username:        user.Username,
+		Email:           user.Email,
+		FullName:        user.FullName,
+		Status:          user.Status,
+		AvatarKey:       user.AvatarKey,
+		EmailVerifiedAt: user.EmailVerifiedAt,
+		LastLoginAt:     user.LastLoginAt,
+		CreatedAt:       user.CreatedAt,
+		UpdatedAt:       user.UpdatedAt,
 	}
 }
 
 // Register handles POST /api/v1/users/register
 // @Summary Register a new user
-// @Description Create a new user account
+// @Description Create a new user account and send a verification email. Does not issue auth tokens until the email is verified.
 // @Tags users
 // @Accept json
 // @Produce json
@@ -284,17 +303,11 @@ func (h *Handler) Register(c echo.Context) error {
 		})
 	}
 
-	// Set tokens in cookies (access + refresh)
-	h.jwtService.SetTokenCookie(c, output.AccessToken)
-	h.jwtService.SetRefreshTokenCookie(c, output.RefreshToken)
-
 	dto := toUserDTO(output.User)
 	return c.JSON(http.StatusCreated, AuthResponse{
-		Success:      true,
-		Message:      "User registered successfully",
-		Token:        output.AccessToken,
-		RefreshToken: output.RefreshToken,
-		User:         &dto,
+		Success: true,
+		Message: "User registered successfully",
+		User:    &dto,
 	})
 }
 
@@ -669,6 +682,62 @@ func (h *Handler) Profile(c echo.Context) error {
 	})
 }
 
+// UpdateProfile handles PUT /api/v1/users/profile
+// @Summary Update profile
+// @Description Update the authenticated user's full name
+// @Tags users
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param profile body UpdateProfileRequest true "Profile update data"
+// @Success 200 {object} UserResponse
+// @Failure 400 {object} UserResponse
+// @Failure 401 {object} UserResponse
+// @Failure 403 {object} UserResponse
+// @Failure 404 {object} UserResponse
+// @Failure 500 {object} UserResponse
+// @Router /api/v1/users/profile [put]
+func (h *Handler) UpdateProfile(c echo.Context) error {
+	traceID := xid.New().String()
+
+	userID, err := GetUserIdFromContext(c)
+	if err != nil {
+		return c.JSON(http.StatusUnauthorized, UserResponse{
+			Success: false,
+			Message: "User not authenticated",
+		})
+	}
+
+	var req UpdateProfileRequest
+	if err := bindJSON(c, &req); err != nil {
+		log.Err(err).Str("path", c.Path()).Msg("failed to bind JSON request body")
+		return c.JSON(http.StatusBadRequest, UserResponse{
+			Success: false,
+			Message: "Invalid request body",
+		})
+	}
+
+	output := h.service.UpdateProfile(c.Request().Context(), &UpdateProfileInput{
+		TraceId:  traceID,
+		Id:       userID,
+		FullName: req.FullName,
+	})
+
+	if !output.Success {
+		return c.JSON(statusForError(output.ErrorCode), UserResponse{
+			Success: false,
+			Message: output.Message,
+		})
+	}
+
+	dto := toUserDTO(output.User)
+	return c.JSON(http.StatusOK, UserResponse{
+		Success: true,
+		Message: output.Message,
+		Data:    &dto,
+	})
+}
+
 // UpdateUsername handles PUT /api/v1/users/profile/username
 // @Summary Update username
 // @Description Update the authenticated user's username
@@ -850,6 +919,57 @@ func (h *Handler) UploadAvatar(c echo.Context) error {
 	return c.JSON(http.StatusAccepted, AvatarUploadResponse{
 		Success: true,
 		Message: output.Message,
+	})
+}
+
+// GetAvatar handles GET /api/v1/users/profile/avatar
+// @Summary Get profile avatar
+// @Description Fetch the authenticated user's profile photo. Serves the local
+// @Description file directly when local storage is configured, or redirects to
+// @Description a short-lived presigned URL when S3/R2 storage is configured.
+// @Tags users
+// @Produce octet-stream
+// @Security BearerAuth
+// @Success 200 {file} file
+// @Success 307 {string} string "Temporary redirect to presigned avatar URL"
+// @Failure 400 {object} AvatarUploadResponse
+// @Failure 401 {object} AvatarUploadResponse
+// @Failure 404 {object} AvatarUploadResponse
+// @Failure 500 {object} AvatarUploadResponse
+// @Router /api/v1/users/profile/avatar [get]
+func (h *Handler) GetAvatar(c echo.Context) error {
+	traceID := xid.New().String()
+
+	userID, err := GetUserIdFromContext(c)
+	if err != nil {
+		return c.JSON(http.StatusUnauthorized, AvatarUploadResponse{
+			Success: false,
+			Message: "User not authenticated",
+		})
+	}
+
+	output := h.service.GetAvatar(c.Request().Context(), &GetAvatarInput{
+		TraceId: traceID,
+		Id:      userID,
+	})
+
+	if !output.Success {
+		return c.JSON(statusForError(output.ErrorCode), AvatarUploadResponse{
+			Success: false,
+			Message: output.Message,
+		})
+	}
+
+	if output.URL != "" {
+		return c.Redirect(http.StatusTemporaryRedirect, output.URL)
+	}
+	if output.LocalPath != "" {
+		return c.File(output.LocalPath)
+	}
+
+	return c.JSON(http.StatusInternalServerError, AvatarUploadResponse{
+		Success: false,
+		Message: "Avatar storage is not configured",
 	})
 }
 
@@ -1102,8 +1222,9 @@ type UserListResponse struct {
 // UpdateUserStatus handles PUT /api/v1/users/:id/status
 // @Summary Update a user's status
 // @Description Set a user's status to active, disabled, or suspended. Requires
-// @Description the super_user permission. Disabling or suspending also revokes
-// @Description all the target's active refresh tokens.
+// @Description the super_user permission. Disabling or suspending also bumps
+// @Description token_version and revokes all active refresh tokens so existing
+// @Description sessions die immediately.
 // @Tags users
 // @Accept json
 // @Produce json
@@ -1225,11 +1346,16 @@ func (h *Handler) ListUsers(c echo.Context) error {
 		users = append(users, toUserDTO(u))
 	}
 
+	totalPages := 0
+	if output.Size > 0 && output.Total > 0 {
+		totalPages = (output.Total + output.Size - 1) / output.Size
+	}
+
 	return c.JSON(http.StatusOK, UserListResponse{
 		Success:    true,
 		Message:    output.Message,
 		Data:       users,
-		Pagination: PaginationResponse{Page: output.Page, PageSize: output.Size, Total: output.Total},
+		Pagination: PaginationResponse{Page: output.Page, PageSize: output.Size, Total: output.Total, TotalPages: totalPages},
 	})
 }
 
@@ -1245,6 +1371,7 @@ func (h *Handler) ListUsers(c echo.Context) error {
 // @Failure 400 {object} UserResponse
 // @Failure 401 {object} UserResponse
 // @Failure 403 {object} UserResponse
+// @Failure 404 {object} UserResponse
 // @Failure 500 {object} UserResponse
 // @Router /api/v1/users/{id} [get]
 func (h *Handler) GetUser(c echo.Context) error {
@@ -1337,5 +1464,288 @@ func (h *Handler) DeleteUser(c echo.Context) error {
 	return c.JSON(http.StatusOK, UserResponse{
 		Success: true,
 		Message: output.Message,
+	})
+}
+
+// RoleDTO represents one RBAC role and its assigned permissions.
+type RoleDTO struct {
+	Id          int       `json:"id"`
+	Name        string    `json:"name"`
+	Permissions []string  `json:"permissions"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// RoleListResponse is the HTTP response for listing RBAC roles.
+type RoleListResponse struct {
+	Success bool      `json:"success"`
+	Message string    `json:"message"`
+	Data    []RoleDTO `json:"data,omitempty"`
+}
+
+// PermissionListResponse is the HTTP response for listing catalog permissions.
+type PermissionListResponse struct {
+	Success bool     `json:"success"`
+	Message string   `json:"message"`
+	Data    []string `json:"data,omitempty"`
+}
+
+// UserRolesResponse is the HTTP response for fetching roles assigned to a user.
+type UserRolesResponse struct {
+	Success bool     `json:"success"`
+	Message string   `json:"message"`
+	Data    []string `json:"data,omitempty"`
+}
+
+// PermissionAuditDTO represents one permission audit log entry.
+type PermissionAuditDTO struct {
+	Id         int       `json:"id"`
+	ActorId    *int      `json:"actor_id,omitempty"`
+	TargetId   int       `json:"target_id"`
+	Permission string    `json:"permission"`
+	Action     string    `json:"action"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// PermissionAuditListResponse is the HTTP response for listing permission audit rows.
+type PermissionAuditListResponse struct {
+	Success    bool                 `json:"success"`
+	Message    string               `json:"message"`
+	Data       []PermissionAuditDTO `json:"data,omitempty"`
+	Pagination PaginationResponse   `json:"pagination,omitempty"`
+}
+
+// ListRoles handles GET /api/v1/users/roles
+// @Summary List RBAC roles
+// @Description List all roles along with their assigned permissions. Requires the super_user permission.
+// @Tags users
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {object} RoleListResponse
+// @Failure 401 {object} RoleListResponse
+// @Failure 403 {object} RoleListResponse
+// @Failure 500 {object} RoleListResponse
+// @Router /api/v1/users/roles [get]
+func (h *Handler) ListRoles(c echo.Context) error {
+	traceID := xid.New().String()
+
+	actorID, err := GetUserIdFromContext(c)
+	if err != nil {
+		return c.JSON(http.StatusUnauthorized, RoleListResponse{
+			Success: false,
+			Message: "User not authenticated",
+		})
+	}
+
+	output := h.service.ListRoles(c.Request().Context(), &ListRolesInput{
+		TraceId: traceID,
+		ActorId: actorID,
+	})
+	if !output.Success {
+		return c.JSON(statusForError(output.ErrorCode), RoleListResponse{
+			Success: false,
+			Message: output.Message,
+		})
+	}
+
+	roles := make([]RoleDTO, 0, len(output.Roles))
+	for _, r := range output.Roles {
+		roles = append(roles, RoleDTO{
+			Id:          r.Id,
+			Name:        r.Name,
+			Permissions: r.Permissions,
+			CreatedAt:   r.CreatedAt,
+		})
+	}
+
+	return c.JSON(http.StatusOK, RoleListResponse{
+		Success: true,
+		Message: output.Message,
+		Data:    roles,
+	})
+}
+
+// ListPermissions handles GET /api/v1/users/permissions
+// @Summary List catalog permissions
+// @Description List all catalog-registered permissions. Requires the super_user permission.
+// @Tags users
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {object} PermissionListResponse
+// @Failure 401 {object} PermissionListResponse
+// @Failure 403 {object} PermissionListResponse
+// @Failure 500 {object} PermissionListResponse
+// @Router /api/v1/users/permissions [get]
+func (h *Handler) ListPermissions(c echo.Context) error {
+	traceID := xid.New().String()
+
+	actorID, err := GetUserIdFromContext(c)
+	if err != nil {
+		return c.JSON(http.StatusUnauthorized, PermissionListResponse{
+			Success: false,
+			Message: "User not authenticated",
+		})
+	}
+
+	output := h.service.ListPermissions(c.Request().Context(), &ListPermissionsInput{
+		TraceId: traceID,
+		ActorId: actorID,
+	})
+	if !output.Success {
+		return c.JSON(statusForError(output.ErrorCode), PermissionListResponse{
+			Success: false,
+			Message: output.Message,
+		})
+	}
+
+	return c.JSON(http.StatusOK, PermissionListResponse{
+		Success: true,
+		Message: output.Message,
+		Data:    output.Permissions,
+	})
+}
+
+// GetUserRoles handles GET /api/v1/users/:id/roles
+// @Summary Get user roles
+// @Description List the role names assigned to a user. Requires the super_user permission.
+// @Tags users
+// @Produce json
+// @Security BearerAuth
+// @Param id path int true "User ID"
+// @Success 200 {object} UserRolesResponse
+// @Failure 400 {object} UserRolesResponse
+// @Failure 401 {object} UserRolesResponse
+// @Failure 403 {object} UserRolesResponse
+// @Failure 404 {object} UserRolesResponse
+// @Failure 500 {object} UserRolesResponse
+// @Router /api/v1/users/{id}/roles [get]
+func (h *Handler) GetUserRoles(c echo.Context) error {
+	traceID := xid.New().String()
+
+	actorID, err := GetUserIdFromContext(c)
+	if err != nil {
+		return c.JSON(http.StatusUnauthorized, UserRolesResponse{
+			Success: false,
+			Message: "User not authenticated",
+		})
+	}
+
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		return c.JSON(http.StatusBadRequest, UserRolesResponse{
+			Success: false,
+			Message: "Invalid user id",
+		})
+	}
+
+	output := h.service.GetUserRoles(c.Request().Context(), &GetUserRolesInput{
+		TraceId:      traceID,
+		ActorId:      actorID,
+		TargetUserId: id,
+	})
+	if !output.Success {
+		return c.JSON(statusForError(output.ErrorCode), UserRolesResponse{
+			Success: false,
+			Message: output.Message,
+		})
+	}
+
+	return c.JSON(http.StatusOK, UserRolesResponse{
+		Success: true,
+		Message: output.Message,
+		Data:    output.Roles,
+	})
+}
+
+// ListPermissionAudit handles GET /api/v1/users/audit/permissions
+// @Summary List permission audit log
+// @Description List paginated permission grant/revoke audit entries with optional target_id and actor_id filters. Requires the super_user permission.
+// @Tags users
+// @Produce json
+// @Security BearerAuth
+// @Param page query int false "Page (1-based, default 1)"
+// @Param size query int false "Page size (default 20, max 100)"
+// @Param target_id query int false "Filter by target user ID"
+// @Param actor_id query int false "Filter by actor user ID"
+// @Success 200 {object} PermissionAuditListResponse
+// @Failure 400 {object} PermissionAuditListResponse
+// @Failure 401 {object} PermissionAuditListResponse
+// @Failure 403 {object} PermissionAuditListResponse
+// @Failure 500 {object} PermissionAuditListResponse
+// @Router /api/v1/users/audit/permissions [get]
+func (h *Handler) ListPermissionAudit(c echo.Context) error {
+	traceID := xid.New().String()
+
+	actorID, err := GetUserIdFromContext(c)
+	if err != nil {
+		return c.JSON(http.StatusUnauthorized, PermissionAuditListResponse{
+			Success: false,
+			Message: "User not authenticated",
+		})
+	}
+
+	page, _ := strconv.Atoi(c.QueryParam("page"))
+	size, _ := strconv.Atoi(c.QueryParam("size"))
+
+	var targetFilter *int
+	if raw := strings.TrimSpace(c.QueryParam("target_id")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, PermissionAuditListResponse{
+				Success: false,
+				Message: "Invalid target_id",
+			})
+		}
+		targetFilter = &v
+	}
+
+	var actorFilter *int
+	if raw := strings.TrimSpace(c.QueryParam("actor_id")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, PermissionAuditListResponse{
+				Success: false,
+				Message: "Invalid actor_id",
+			})
+		}
+		actorFilter = &v
+	}
+
+	output := h.service.ListPermissionAudit(c.Request().Context(), &ListPermissionAuditInput{
+		TraceId:  traceID,
+		ActorId:  actorID,
+		Page:     page,
+		Size:     size,
+		TargetId: targetFilter,
+		ActorRef: actorFilter,
+	})
+	if !output.Success {
+		return c.JSON(statusForError(output.ErrorCode), PermissionAuditListResponse{
+			Success: false,
+			Message: output.Message,
+		})
+	}
+
+	entries := make([]PermissionAuditDTO, 0, len(output.Entries))
+	for _, entry := range output.Entries {
+		entries = append(entries, PermissionAuditDTO{
+			Id:         entry.Id,
+			ActorId:    entry.ActorId,
+			TargetId:   entry.TargetId,
+			Permission: entry.Permission,
+			Action:     entry.Action,
+			CreatedAt:  entry.CreatedAt,
+		})
+	}
+
+	totalPages := 0
+	if output.Size > 0 && output.Total > 0 {
+		totalPages = (output.Total + output.Size - 1) / output.Size
+	}
+
+	return c.JSON(http.StatusOK, PermissionAuditListResponse{
+		Success:    true,
+		Message:    output.Message,
+		Data:       entries,
+		Pagination: PaginationResponse{Page: output.Page, PageSize: output.Size, Total: output.Total, TotalPages: totalPages},
 	})
 }

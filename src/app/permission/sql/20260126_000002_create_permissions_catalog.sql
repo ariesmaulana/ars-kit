@@ -8,3 +8,4 @@ CREATE TABLE IF NOT EXISTS permissions (
 );
 
 -- +goose Down
+DROP TABLE IF EXISTS permissions;

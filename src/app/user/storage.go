@@ -27,6 +27,12 @@ func NewStorage(pool *pgxpool.Pool) Storage {
 	}
 }
 
+var ilikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeILIKE(s string) string {
+	return ilikeEscaper.Replace(s)
+}
+
 func (st *storageTx) ListUsers(ctx context.Context, page, size int, filter, status string) ([]User, int, error) {
 	if page < 1 {
 		page = 1
@@ -34,27 +40,31 @@ func (st *storageTx) ListUsers(ctx context.Context, page, size int, filter, stat
 	if size < 1 {
 		size = 10
 	}
+	if size > maxListPageSize {
+		size = maxListPageSize
+	}
 	offset := (page - 1) * size
+	escapedFilter := escapeILIKE(filter)
 
 	countQuery := `
 		SELECT count(*) FROM users
-		WHERE ($1 = '' OR username ILIKE '%' || $1 || '%' OR email ILIKE '%' || $1 || '%')
+		WHERE ($1 = '' OR username ILIKE '%' || $1 || '%' ESCAPE '\' OR email ILIKE '%' || $1 || '%' ESCAPE '\')
 		AND ($2 = '' OR status::text = $2)
 	`
 	var total int
-	if err := st.tx.QueryRow(ctx, countQuery, filter, status).Scan(&total); err != nil {
+	if err := st.tx.QueryRow(ctx, countQuery, escapedFilter, status).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("failed to count users: %w", err)
 	}
 
 	query := `
 		SELECT id, username, email, full_name, status, avatar_key, email_verified_at, last_login_at, created_at, updated_at
 		FROM users
-		WHERE ($1 = '' OR username ILIKE '%' || $1 || '%' OR email ILIKE '%' || $1 || '%')
+		WHERE ($1 = '' OR username ILIKE '%' || $1 || '%' ESCAPE '\' OR email ILIKE '%' || $1 || '%' ESCAPE '\')
 		AND ($4 = '' OR status::text = $4)
 		ORDER BY id
 		LIMIT $2 OFFSET $3
 	`
-	rows, err := st.tx.Query(ctx, query, filter, size, offset, status)
+	rows, err := st.tx.Query(ctx, query, escapedFilter, size, offset, status)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to list users: %w", err)
 	}
@@ -167,6 +177,15 @@ func (st *storageTx) UpdateUsername(ctx context.Context, id int, newUsername str
 	_, err := st.tx.Exec(ctx, query, newUsername, id)
 	if err != nil {
 		return fmt.Errorf("failed to update username: %w", err)
+	}
+	return nil
+}
+
+func (st *storageTx) UpdateFullName(ctx context.Context, id int, fullName string) error {
+	query := `UPDATE users SET full_name = $1, updated_at = NOW() WHERE id = $2`
+	_, err := st.tx.Exec(ctx, query, fullName, id)
+	if err != nil {
+		return fmt.Errorf("failed to update full name: %w", err)
 	}
 	return nil
 }
@@ -383,7 +402,7 @@ func (st *storageTx) UpdateAvatarKey(ctx context.Context, id int, avatarKey stri
 // given time. The timestamp is passed in by the caller (typically clock.Now())
 // so the write is deterministic and testable, rather than using SQL NOW().
 func (st *storageTx) UpdateLastLogin(ctx context.Context, id int, at time.Time) error {
-	query := `UPDATE users SET last_login_at = $2::timestamptz, updated_at = $2::timestamp WHERE id = $1`
+	query := `UPDATE users SET last_login_at = $2::timestamptz, updated_at = $2::timestamptz WHERE id = $1`
 	_, err := st.tx.Exec(ctx, query, id, at)
 	if err != nil {
 		return fmt.Errorf("failed to update last login: %w", err)
@@ -450,6 +469,24 @@ func (st *storageTx) UpdateEmailVerified(ctx context.Context, userID int, at tim
 		return fmt.Errorf("failed to update email verified: %w", err)
 	}
 	return nil
+}
+
+func (st *storageTx) PruneRefreshTokens(ctx context.Context, before time.Time) (int64, error) {
+	query := `DELETE FROM refresh_tokens WHERE expires_at < $1 OR (revoked_at IS NOT NULL AND revoked_at < $1)`
+	tag, err := st.tx.Exec(ctx, query, before)
+	if err != nil {
+		return 0, fmt.Errorf("failed to prune refresh tokens: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+func (st *storageTx) PruneEmailTokens(ctx context.Context, before time.Time) (int64, error) {
+	query := `DELETE FROM email_tokens WHERE expires_at < $1 OR (used_at IS NOT NULL AND used_at < $1)`
+	tag, err := st.tx.Exec(ctx, query, before)
+	if err != nil {
+		return 0, fmt.Errorf("failed to prune email tokens: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // Commit commits the transaction

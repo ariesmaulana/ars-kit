@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ariesmaulana/ars-kit/src/app/permission"
 	"github.com/ariesmaulana/ars-kit/src/app/upload"
 	"github.com/ariesmaulana/ars-kit/src/app/upload/uploadfakes"
 	"github.com/ariesmaulana/ars-kit/src/app/user"
@@ -128,6 +130,10 @@ func TestServiceUploadAvatar(t *testing.T) {
 			t.Run("Should stage file and enqueue avatar_upload job", func(t *testing.T) {
 				stagingDir := t.TempDir()
 				app := initUserAppWithStagingDir(appCtx, stagingDir)
+				app.PermissionSvcMock.CheckPermissionStub = func(_ context.Context, in *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+					assert.Equal(t, user.PermissionUpdateProfile, in.Permission)
+					return createGrantedPermissionCheck()
+				}
 				fakeUploader := &uploadfakes.UploaderFake{}
 				_, _, teardown := avatarTestEngine(app, fakeUploader)
 				defer teardown()
@@ -179,6 +185,10 @@ func TestServiceUploadAvatar(t *testing.T) {
 			t.Run("Should pass the previous avatar key to the job", func(t *testing.T) {
 				stagingDir := t.TempDir()
 				app := initUserAppWithStagingDir(appCtx, stagingDir)
+				app.PermissionSvcMock.CheckPermissionStub = func(_ context.Context, in *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+					assert.Equal(t, user.PermissionUpdateProfile, in.Permission)
+					return createGrantedPermissionCheck()
+				}
 				fakeUploader := &uploadfakes.UploaderFake{}
 				_, _, teardown := avatarTestEngine(app, fakeUploader)
 				defer teardown()
@@ -219,22 +229,32 @@ func TestServiceUploadAvatar(t *testing.T) {
 				oversize := bytes.Repeat([]byte{0x01}, 2*1024*1024+1)
 
 				rows := []struct {
-					name    string
-					input   *user.UploadAvatarInput
-					traceID string
-					message string
-					code    user.ErrorCode
+					name            string
+					input           *user.UploadAvatarInput
+					traceID         string
+					message         string
+					code            user.ErrorCode
+					permissionCheck *permission.CheckPermissionOutput
 				}{
-					{"empty trace id", &user.UploadAvatarInput{TraceId: "", Id: int(u.Id), Reader: bytes.NewReader([]byte{0x01}), Filename: "a.jpg"}, "trace-rej-empty", "TraceId is mandatory", user.ErrorCodeValidation},
-					{"empty user id", &user.UploadAvatarInput{TraceId: "trace-rej-noid", Id: 0, Reader: bytes.NewReader([]byte{0x01}), Filename: "a.jpg"}, "trace-rej-noid", "User ID is mandatory", user.ErrorCodeValidation},
-					{"nil reader", &user.UploadAvatarInput{TraceId: "trace-rej-noreader", Id: int(u.Id), Reader: nil, Filename: "a.jpg"}, "trace-rej-noreader", "avatar file is required", user.ErrorCodeValidation},
-					{"empty filename", &user.UploadAvatarInput{TraceId: "trace-rej-nofname", Id: int(u.Id), Reader: bytes.NewReader([]byte{0x01}), Filename: "  "}, "trace-rej-nofname", "avatar filename is required", user.ErrorCodeValidation},
-					{"unknown user", &user.UploadAvatarInput{TraceId: "trace-rej-nouser", Id: 999999999, Reader: bytes.NewReader([]byte{0x01}), Filename: "a.jpg"}, "trace-rej-nouser", "User not found", user.ErrorCodeValidation},
-					{"oversize file", &user.UploadAvatarInput{TraceId: "trace-rej-big", Id: int(u.Id), Reader: bytes.NewReader(oversize), Filename: "a.jpg", SizeHint: int64(len(oversize))}, "trace-rej-big", "avatar must be ≤ 2MB", user.ErrorCodeValidation},
+					{"empty trace id", &user.UploadAvatarInput{TraceId: "", Id: int(u.Id), Reader: bytes.NewReader([]byte{0x01}), Filename: "a.jpg"}, "trace-rej-empty", "TraceId is mandatory", user.ErrorCodeValidation, createGrantedPermissionCheck()},
+					{"empty user id", &user.UploadAvatarInput{TraceId: "trace-rej-noid", Id: 0, Reader: bytes.NewReader([]byte{0x01}), Filename: "a.jpg"}, "trace-rej-noid", "User ID is mandatory", user.ErrorCodeValidation, createGrantedPermissionCheck()},
+					{"nil reader", &user.UploadAvatarInput{TraceId: "trace-rej-noreader", Id: int(u.Id), Reader: nil, Filename: "a.jpg"}, "trace-rej-noreader", "avatar file is required", user.ErrorCodeValidation, createGrantedPermissionCheck()},
+					{"empty filename", &user.UploadAvatarInput{TraceId: "trace-rej-nofname", Id: int(u.Id), Reader: bytes.NewReader([]byte{0x01}), Filename: "  "}, "trace-rej-nofname", "avatar filename is required", user.ErrorCodeValidation, createGrantedPermissionCheck()},
+					{"permission denied", &user.UploadAvatarInput{TraceId: "trace-rej-perm", Id: int(u.Id), Reader: bytes.NewReader([]byte{0xff, 0xd8, 0xff, 0xd9}), Filename: "a.jpg"}, "trace-rej-perm", "Unauthorized: you do not have permission to update profile", user.ErrorCodeForbidden, createDeniedPermissionCheck()},
+					{"path traversal filename", &user.UploadAvatarInput{TraceId: "trace-rej-path", Id: int(u.Id), Reader: bytes.NewReader([]byte{0xff, 0xd8, 0xff, 0xd9}), Filename: "../a.jpg"}, "trace-rej-path", "invalid avatar filename", user.ErrorCodeValidation, createGrantedPermissionCheck()},
+					{"unknown user", &user.UploadAvatarInput{TraceId: "trace-rej-nouser", Id: 999999999, Reader: bytes.NewReader([]byte{0x01}), Filename: "a.jpg"}, "trace-rej-nouser", "User not found", user.ErrorCodeValidation, createGrantedPermissionCheck()},
+					{"oversize file", &user.UploadAvatarInput{TraceId: "trace-rej-big", Id: int(u.Id), Reader: bytes.NewReader(oversize), Filename: "a.jpg", SizeHint: int64(len(oversize))}, "trace-rej-big", "avatar must be ≤ 2MB", user.ErrorCodeValidation, createGrantedPermissionCheck()},
+					{"empty file", &user.UploadAvatarInput{TraceId: "trace-rej-emptybody", Id: int(u.Id), Reader: bytes.NewReader([]byte{}), Filename: "a.jpg"}, "trace-rej-emptybody", "avatar file is empty", user.ErrorCodeValidation, createGrantedPermissionCheck()},
+					{"spoofed jpg containing plain text", &user.UploadAvatarInput{TraceId: "trace-rej-spoof", Id: int(u.Id), Reader: bytes.NewReader([]byte("not an image at all")), Filename: "photo.jpg"}, "trace-rej-spoof", "unsupported image type — use jpeg/png/webp", user.ErrorCodeValidation, createGrantedPermissionCheck()},
+					{"disallowed extension", &user.UploadAvatarInput{TraceId: "trace-rej-txt", Id: int(u.Id), Reader: bytes.NewReader([]byte("hello")), Filename: "doc.txt"}, "trace-rej-txt", "unsupported image type — use jpeg/png/webp", user.ErrorCodeValidation, createGrantedPermissionCheck()},
 				}
 
 				for _, row := range rows {
 					t.Run(row.name, func(t *testing.T) {
+						app.PermissionSvcMock.CheckPermissionStub = func(_ context.Context, in *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+							assert.Equal(t, user.PermissionUpdateProfile, in.Permission)
+							return row.permissionCheck
+						}
 						output := app.Service.UploadAvatar(ctx, row.input)
 						assert.False(t, output.Success)
 						assert.Equal(t, row.code, output.ErrorCode)
@@ -253,6 +273,10 @@ func TestServiceUploadAvatar(t *testing.T) {
 			t.Run("Should run UploadFile then Cleanup end to end", func(t *testing.T) {
 				stagingDir := t.TempDir()
 				app := initUserAppWithStagingDir(appCtx, stagingDir)
+				app.PermissionSvcMock.CheckPermissionStub = func(_ context.Context, in *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+					assert.Equal(t, user.PermissionUpdateProfile, in.Permission)
+					return createGrantedPermissionCheck()
+				}
 				fakeUploader := &uploadfakes.UploaderFake{}
 				// Echo the service-minted key like the real lib does with KeyOverride.
 				fakeUploader.UploadStub = func(_ context.Context, req upload.UploadRequest) (*upload.UploadResult, error) {
@@ -307,6 +331,182 @@ func TestServiceUploadAvatar(t *testing.T) {
 
 				done := getAvatarJob(ctx, t, app, "trace-avatar-e2e")
 				assert.Equal(t, workflow.StatusDone, done.Status)
+			})
+
+			t.Run("Should remove staged file and directory via OnFail when upload terminally fails", func(t *testing.T) {
+				stagingDir := t.TempDir()
+				app := initUserAppWithStagingDir(appCtx, stagingDir)
+				app.PermissionSvcMock.CheckPermissionStub = func(_ context.Context, _ *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+					return createGrantedPermissionCheck()
+				}
+				fakeUploader := &uploadfakes.UploaderFake{}
+				fakeUploader.UploadReturns(nil, errors.New("s3 unavailable"))
+				engine, store, teardown := avatarTestEngine(app, fakeUploader)
+				defer teardown()
+				ctx := context.Background()
+
+				u := app.Helper.InsertUser(ctx, t, "avatarfail", "avatarfail@example.com", "Avatar Fail", "password123")
+				output := app.Service.UploadAvatar(ctx, &user.UploadAvatarInput{
+					TraceId:  "trace-avatar-fail",
+					Id:       int(u.Id),
+					Reader:   bytes.NewReader([]byte{0xff, 0xd8, 0xff, 0xd9}),
+					Filename: "photo.jpg",
+					SizeHint: 4,
+				})
+				require.True(t, output.Success)
+
+				step := acquireAvatarJob(ctx, t, store, "trace-avatar-fail")
+				// Simulate final retry attempt (MaxRetries is 3).
+				step.RetryCount = 3
+				var payload workflow.AvatarUploadPayload
+				require.NoError(t, json.Unmarshal(step.Payload, &payload))
+
+				executor := workflow.NewExecutor(engine, store)
+				require.NoError(t, executor.Execute(ctx, step))
+
+				failed := getAvatarJob(ctx, t, app, "trace-avatar-fail")
+				assert.Equal(t, workflow.StatusFailed, failed.Status)
+
+				_, fileErr := os.Stat(payload.StagedPath)
+				assert.True(t, os.IsNotExist(fileErr), "staged file must be deleted on terminal failure")
+				_, dirErr := os.Stat(filepath.Dir(payload.StagedPath))
+				assert.True(t, os.IsNotExist(dirErr), "staging trace dir must be deleted on terminal failure")
+			})
+		})
+	})
+}
+
+func TestServiceGetAvatar(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "Service GetAvatar", func() {
+
+			// ========== 1. Declare Fixture Variables ==========
+			var Users []DataUser
+
+			// ========== 2. Define Test Structures ==========
+			type input struct {
+				traceId string
+				userID  int
+				mode    string // "local" | "s3"
+			}
+			type expected struct {
+				success           bool
+				message           string
+				errorCode         user.ErrorCode
+				hasLocalPath      bool
+				url               string
+				expectedCountMock int
+			}
+			type testRow struct {
+				name     string
+				input    *input
+				expected *expected
+			}
+
+			// ========== 3. Setup Fixtures ==========
+			suite.Setup(func(ctx context.Context, app *UserApp) {
+				Users = []DataUser{
+					{Idx: 0, Username: "hasavatar", Email: "has@example.com", FullName: "Has Avatar", Password: "password123"},
+					{Idx: 1, Username: "missingfile", Email: "miss@example.com", FullName: "Missing File", Password: "password123"},
+					{Idx: 2, Username: "noavatar", Email: "no@example.com", FullName: "No Avatar", Password: "password123"},
+				}
+				for i, u := range Users {
+					inserted := app.Helper.InsertUserWithHashedPassword(ctx, t, u.Username, u.Email, u.FullName, u.Password)
+					Users[i].Id = inserted.Id
+				}
+
+				tx, err := app.Storage.BeginTx(ctx)
+				require.NoError(t, err)
+				require.NoError(t, tx.UpdateAvatarKey(ctx, Users[0].Id, "avatars/existing.jpg"))
+				require.NoError(t, tx.UpdateAvatarKey(ctx, Users[1].Id, "avatars/missing.jpg"))
+				require.NoError(t, tx.Commit())
+			})
+
+			// ========== 4. Define Test Runner ==========
+			runtest := func(t *testing.T, app *UserApp, r *testRow) {
+				ctx := context.Background()
+
+				localDir := ""
+				if r.input.mode == "local" {
+					localDir = t.TempDir()
+					existingPath := filepath.Join(localDir, "avatars", "existing.jpg")
+					require.NoError(t, os.MkdirAll(filepath.Dir(existingPath), 0o755))
+					require.NoError(t, os.WriteFile(existingPath, []byte{0xff, 0xd8, 0xff, 0xd9}, 0o644))
+				}
+
+				testApp := initUserAppWithAvatarCfg(app.AppContext, user.AvatarConfig{
+					LocalBaseDir: localDir,
+				})
+
+				counter := &testsuite.Counter{}
+				testApp.UploadMock.PresignedURLStub = func(_ context.Context, key string, expiry time.Duration) (string, error) {
+					assert.Equal(t, "avatars/existing.jpg", key, r.name)
+					assert.Equal(t, 15*time.Minute, expiry, r.name)
+					counter.Inc()
+					return "https://cdn.example.com/presigned.jpg", nil
+				}
+
+				initialUsers := app.Helper.GetAllUsers(ctx, t)
+
+				output := testApp.Service.GetAvatar(ctx, &user.GetAvatarInput{
+					TraceId: r.input.traceId,
+					Id:      r.input.userID,
+				})
+
+				afterUsers := app.Helper.GetAllUsers(ctx, t)
+				assert.Equal(t, initialUsers, afterUsers, r.name+" - GetAvatar must not mutate users")
+
+				assert.Equal(t, r.expected.success, output.Success, r.name)
+				assert.Equal(t, r.expected.message, output.Message, r.name)
+				assert.Equal(t, r.expected.errorCode, output.ErrorCode, r.name)
+				assert.Equal(t, r.expected.expectedCountMock, counter.Total(), r.name+" - presign call count")
+
+				if r.expected.hasLocalPath {
+					assert.Equal(t, filepath.Join(localDir, "avatars", "existing.jpg"), output.LocalPath, r.name)
+					assert.Empty(t, output.URL, r.name)
+				}
+				if r.expected.url != "" {
+					assert.Equal(t, r.expected.url, output.URL, r.name)
+					assert.Empty(t, output.LocalPath, r.name)
+				}
+			}
+
+			// ========== 5. Define Rows Runner ==========
+			runRows := func(t *testing.T, app *UserApp, rows []*testRow) {
+				for _, r := range rows {
+					runtest(t, app, r)
+				}
+			}
+
+			// ========== 6. Execute Test Scenarios ==========
+			suite.Run(t, "GetAvatar scenarios", func(t *testing.T, ctx context.Context, app *UserApp) {
+				runRows(t, app, []*testRow{
+					{
+						name:     "Should resolve local file path when avatar exists locally",
+						input:    &input{traceId: "trace-get-local", userID: Users[0].Id, mode: "local"},
+						expected: &expected{success: true, message: "Avatar retrieved successfully", hasLocalPath: true},
+					},
+					{
+						name:     "Should return not found when local avatar file is missing on disk",
+						input:    &input{traceId: "trace-get-local-miss", userID: Users[1].Id, mode: "local"},
+						expected: &expected{success: false, message: "Avatar file not found", errorCode: user.ErrorCodeNotFound},
+					},
+					{
+						name:     "Should generate presigned URL for S3 storage",
+						input:    &input{traceId: "trace-get-s3", userID: Users[0].Id, mode: "s3"},
+						expected: &expected{success: true, message: "Avatar retrieved successfully", url: "https://cdn.example.com/presigned.jpg", expectedCountMock: 1},
+					},
+					{
+						name:     "Should return not found when user has no avatar",
+						input:    &input{traceId: "trace-get-none", userID: Users[2].Id, mode: "local"},
+						expected: &expected{success: false, message: "Avatar not found", errorCode: user.ErrorCodeNotFound},
+					},
+					{
+						name:     "Should return not found when user does not exist",
+						input:    &input{traceId: "trace-get-nouser", userID: 999999, mode: "local"},
+						expected: &expected{success: false, message: "User not found", errorCode: user.ErrorCodeNotFound},
+					},
+				})
 			})
 		})
 	})

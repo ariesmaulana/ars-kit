@@ -15,12 +15,13 @@ type Config struct {
 	AppEnv  string
 	Port    string
 
-	DBHost   string
-	DBPort   string
-	DBUser   string
-	DBPass   string
-	DBName   string
-	DBSchema string
+	DBHost    string
+	DBPort    string
+	DBUser    string
+	DBPass    string
+	DBName    string
+	DBSchema  string
+	DBSSLMode string // PostgreSQL sslmode (default: "disable")
 
 	// Database connection pool settings
 	DBMaxConns          int32 // Maximum connections in pool (default: 25)
@@ -40,8 +41,16 @@ type Config struct {
 	WorkflowRetryBackoffSec int // Base retry delay in seconds, doubled per attempt (default: 5)
 	WorkflowRetryMaxSec     int // Retry delay cap in seconds (default: 300)
 
-	JWTSecret       string
-	CORSAllowOrigin string
+	JWTSecret              string
+	JWTAccessExpiryMinutes int    // Access JWT lifetime in minutes (default: 15)
+	JWTRefreshExpiryHours  int    // Refresh token lifetime in hours (default: 168)
+	CookieDomain           string // Optional cookie domain for auth/refresh cookies
+	CORSAllowOrigin        string
+	TrustedProxyMode       string // Client IP extraction: "direct" (default), "xff", "real-ip"
+
+	// Retention / table pruning settings (days)
+	RetentionTokenDays    int // Days to retain expired/revoked refresh and email tokens (default: 30)
+	RetentionWorkflowDays int // Days to retain terminal (done/failed) workflow jobs (default: 14)
 
 	// Per-account login throttling / lockout. A failed login increments a
 	// persisted counter; failures older than LoginFailedWindowMinutes reset it;
@@ -79,8 +88,8 @@ type Config struct {
 	UploadS3UsePathStyle    bool
 }
 
-// InitConfig loads configuration from .env file (if present) or OS environment.
-// Priority: .env file > OS environment variables
+// InitConfig loads configuration from OS environment or .env file (if present).
+// Priority: OS environment variables > .env file
 func InitConfig() (*Config, error) {
 	envs := loadDotEnv(".env")
 
@@ -89,15 +98,18 @@ func InitConfig() (*Config, error) {
 		AppEnv:  getEnv("APP_ENV", envs),
 		Port:    getEnv("PORT", envs),
 
-		DBHost:   getEnv("DB_HOST", envs),
-		DBPort:   getEnv("DB_PORT", envs),
-		DBUser:   getEnv("DB_USER", envs),
-		DBPass:   getEnv("DB_PASS", envs),
-		DBName:   getEnv("DB_NAME", envs),
-		DBSchema: getEnv("DB_SCHEMA", envs),
+		DBHost:    getEnv("DB_HOST", envs),
+		DBPort:    getEnv("DB_PORT", envs),
+		DBUser:    getEnv("DB_USER", envs),
+		DBPass:    getEnv("DB_PASS", envs),
+		DBName:    getEnv("DB_NAME", envs),
+		DBSchema:  getEnv("DB_SCHEMA", envs),
+		DBSSLMode: getEnvOrDefault("DB_SSLMODE", envs, "disable"),
 
-		JWTSecret:       getEnv("JWT_SECRET", envs),
-		CORSAllowOrigin: getEnv("CORS_ALLOW_ORIGIN", envs),
+		JWTSecret:        getEnv("JWT_SECRET", envs),
+		CookieDomain:     getEnv("COOKIE_DOMAIN", envs),
+		CORSAllowOrigin:  getEnv("CORS_ALLOW_ORIGIN", envs),
+		TrustedProxyMode: getEnvOrDefault("TRUSTED_PROXY_MODE", envs, "direct"),
 	}
 
 	var errs []error
@@ -158,6 +170,24 @@ func InitConfig() (*Config, error) {
 		errs = append(errs, err)
 	}
 	cfg.WorkflowRetryMaxSec, err = parseIntEnv("WORKFLOW_RETRY_BACKOFF_MAX", envs, 300)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	cfg.JWTAccessExpiryMinutes, err = parseIntEnv("JWT_ACCESS_EXPIRY_MINUTES", envs, 15)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	cfg.JWTRefreshExpiryHours, err = parseIntEnv("JWT_REFRESH_EXPIRY_HOURS", envs, 168)
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	cfg.RetentionTokenDays, err = parseIntEnv("RETENTION_TOKEN_DAYS", envs, 30)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	cfg.RetentionWorkflowDays, err = parseIntEnv("RETENTION_WORKFLOW_DAYS", envs, 14)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -247,6 +277,40 @@ func (c *Config) validate() error {
 		return errors.New("invalid config: LOGIN_LOCKOUT_MINUTES must be positive")
 	}
 
+	switch c.DBSSLMode {
+	case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+	default:
+		return fmt.Errorf("invalid config: DB_SSLMODE %q not in [disable, allow, prefer, require, verify-ca, verify-full]", c.DBSSLMode)
+	}
+	if c.JWTAccessExpiryMinutes <= 0 {
+		return errors.New("invalid config: JWT_ACCESS_EXPIRY_MINUTES must be positive")
+	}
+	if c.JWTRefreshExpiryHours <= 0 {
+		return errors.New("invalid config: JWT_REFRESH_EXPIRY_HOURS must be positive")
+	}
+	if c.RetentionTokenDays <= 0 {
+		return errors.New("invalid config: RETENTION_TOKEN_DAYS must be positive")
+	}
+	if c.RetentionWorkflowDays <= 0 {
+		return errors.New("invalid config: RETENTION_WORKFLOW_DAYS must be positive")
+	}
+
+	origins := c.CORSAllowOrigins()
+	if len(origins) == 0 {
+		return errors.New("missing required config: CORS_ALLOW_ORIGIN")
+	}
+	for _, origin := range origins {
+		if origin == "*" {
+			return errors.New("invalid config: CORS_ALLOW_ORIGIN must not contain wildcard '*'")
+		}
+	}
+
+	switch c.TrustedProxyMode {
+	case "direct", "xff", "real-ip":
+	default:
+		return fmt.Errorf("invalid config: TRUSTED_PROXY_MODE %q not in [direct, xff, real-ip]", c.TrustedProxyMode)
+	}
+
 	if c.WorkflowWorkers <= 0 {
 		return errors.New("invalid config: WORKFLOW_WORKERS must be positive")
 	}
@@ -304,13 +368,26 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// CORSAllowOrigins parses comma-separated CORS_ALLOW_ORIGIN entries into a
+// trimmed slice of non-empty origin strings.
+func (c *Config) CORSAllowOrigins() []string {
+	parts := strings.Split(c.CORSAllowOrigin, ",")
+	origins := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			origins = append(origins, trimmed)
+		}
+	}
+	return origins
+}
+
 func getEnv(key string, dotEnvMap map[string]string) string {
-	// Priority 1: Check .env file first
-	if val, ok := dotEnvMap[key]; ok && val != "" {
+	// Priority 1: OS environment variables (12-factor: runtime env overrides .env)
+	if val, ok := os.LookupEnv(key); ok {
 		return val
 	}
-	// Priority 2: Check OS environment variables
-	if val, ok := os.LookupEnv(key); ok {
+	// Priority 2: .env file fallback
+	if val, ok := dotEnvMap[key]; ok {
 		return val
 	}
 	return ""

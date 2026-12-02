@@ -54,6 +54,14 @@ type Store interface {
 
 	// Fail marks the job permanently failed. It does NOT touch payload.
 	Fail(ctx context.Context, id int64, lockVersion int, lastErr string) (bool, error)
+
+	// ScrubPayload replaces the persisted payload on a terminally failed job
+	// row (used to redact secrets such as password-reset tokens after failure).
+	ScrubPayload(ctx context.Context, id int64, payload json.RawMessage) error
+
+	// PruneTerminalJobs deletes finished ('done' or 'failed') workflow jobs
+	// whose updated_at is older than before, returning the number of deleted rows.
+	PruneTerminalJobs(ctx context.Context, before time.Time) (int64, error)
 }
 
 // NewStore creates a Store backed by the shared PostgreSQL pool.
@@ -236,4 +244,23 @@ SET status = 'failed',
 		return false, err
 	}
 	return tag.RowsAffected() > 0, nil
+}
+
+func (s *pgStore) ScrubPayload(ctx context.Context, id int64, payload json.RawMessage) error {
+	const q = `
+UPDATE workflow_job
+SET payload = $2,
+    updated_at = now()
+WHERE id = $1 AND status = 'failed'`
+	_, err := s.pool.Exec(ctx, q, id, payload)
+	return err
+}
+
+func (s *pgStore) PruneTerminalJobs(ctx context.Context, before time.Time) (int64, error) {
+	const q = `DELETE FROM workflow_job WHERE status IN ('done', 'failed') AND updated_at < $1`
+	tag, err := s.pool.Exec(ctx, q, before)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }

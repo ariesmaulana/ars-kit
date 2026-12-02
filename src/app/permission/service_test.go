@@ -744,7 +744,7 @@ func TestRolePermissionManagement(t *testing.T) {
 			// ========== 3. Setup Fixtures ==========
 			suite.Setup(func(ctx context.Context, app *PermissionApp) {
 				Actor = DataUser{Idx: 0, ID: 300}
-				Known = "user:profile_update"
+				Known = "report:export"
 
 				app.Helper.AddKnownPermission(ctx, t, Known)
 			})
@@ -910,6 +910,281 @@ func TestRolePermissionManagement(t *testing.T) {
 						expected: &expected{success: false, message: "Permission is mandatory"},
 					},
 				})
+			})
+		})
+	})
+}
+
+func TestUserRemoveAllUserRoles(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "User RemoveAllUserRoles", func() {
+
+			// ========== 1. Declare Fixture Variables ==========
+			var Users []DataUser
+
+			// ========== 2. Define Test Structures ==========
+			type input struct {
+				traceId string
+				userID  int
+				actorID int
+			}
+			type expected struct {
+				success         bool
+				message         string
+				errorCode       string
+				rolesAfter      []string
+				expectedAudits  int
+				auditActionType string
+			}
+			type testRow struct {
+				name     string
+				input    *input
+				expected *expected
+			}
+
+			// ========== 3. Setup Fixtures ==========
+			suite.Setup(func(ctx context.Context, app *PermissionApp) {
+				Users = []DataUser{
+					{Idx: 0, ID: 100},
+					{Idx: 1, ID: 200},
+				}
+
+				app.Helper.AddRole(ctx, t, "editor")
+				app.Helper.SetUserRole(ctx, t, Users[0].ID, permission.RoleMember)
+				app.Helper.SetUserRole(ctx, t, Users[0].ID, "editor")
+			})
+
+			// ========== 4. Define Test Runner ==========
+			runtest := func(t *testing.T, app *PermissionApp, r *testRow) {
+				ctx := context.Background()
+
+				initialRoles := app.Helper.GetUserRoles(ctx, t, r.input.userID)
+				initialAudits := app.Helper.GetPermissionAudit(ctx, t, r.input.userID)
+
+				output := app.Service.RemoveAllUserRoles(ctx, &permission.RemoveAllUserRolesInput{
+					TraceId: r.input.traceId,
+					UserID:  r.input.userID,
+					ActorId: r.input.actorID,
+				})
+
+				afterRoles := app.Helper.GetUserRoles(ctx, t, r.input.userID)
+				afterAudits := app.Helper.GetPermissionAudit(ctx, t, r.input.userID)
+
+				assert.Equal(t, r.expected.success, output.Success, r.name)
+				assert.Equal(t, r.expected.message, output.Message, r.name)
+				assert.Equal(t, r.expected.errorCode, output.ErrorCode, r.name)
+
+				if !r.expected.success {
+					assert.Equal(t, initialRoles, afterRoles, r.name)
+					assert.Equal(t, len(initialAudits), len(afterAudits), r.name)
+					return
+				}
+
+				assert.Equal(t, r.expected.rolesAfter, afterRoles, r.name)
+				assert.Equal(t, len(initialAudits)+r.expected.expectedAudits, len(afterAudits), r.name)
+				for i := len(initialAudits); i < len(afterAudits); i++ {
+					assert.Equal(t, r.expected.auditActionType, afterAudits[i].Action, r.name)
+				}
+			}
+
+			// ========== 5. Define Rows Runner ==========
+			runRows := func(t *testing.T, app *PermissionApp, rows []*testRow) {
+				for _, r := range rows {
+					runtest(t, app, r)
+				}
+			}
+
+			// ========== 6. Execute Test Scenarios ==========
+			suite.Run(t, "RemoveAllUserRoles scenarios", func(t *testing.T, ctx context.Context, app *PermissionApp) {
+				runRows(t, app, []*testRow{
+					{
+						name: "Should remove all roles for a user and write audit rows",
+						input: &input{
+							traceId: "trace-remove-all",
+							userID:  Users[0].ID,
+							actorID: 300,
+						},
+						expected: &expected{
+							success:         true,
+							message:         "All user roles removed successfully",
+							rolesAfter:      nil,
+							expectedAudits:  2,
+							auditActionType: permission.AuditActionRevoke,
+						},
+					},
+					{
+						name: "Should succeed as no-op when user has no roles",
+						input: &input{
+							traceId: "trace-remove-none",
+							userID:  Users[1].ID,
+							actorID: 300,
+						},
+						expected: &expected{
+							success:        true,
+							message:        "All user roles removed successfully",
+							rolesAfter:     nil,
+							expectedAudits: 0,
+						},
+					},
+					{
+						name: "Should fail when TraceId is empty",
+						input: &input{
+							traceId: "",
+							userID:  Users[1].ID,
+							actorID: 300,
+						},
+						expected: &expected{
+							success:   false,
+							message:   "TraceId is mandatory",
+							errorCode: permission.ErrorCodeValidation,
+						},
+					},
+					{
+						name: "Should fail when UserID is zero",
+						input: &input{
+							traceId: "trace-zero-uid",
+							userID:  0,
+							actorID: 300,
+						},
+						expected: &expected{
+							success:   false,
+							message:   "User ID is mandatory",
+							errorCode: permission.ErrorCodeValidation,
+						},
+					},
+				})
+			})
+		})
+	})
+}
+
+func TestRBACReadQueries(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "Permission RBAC read queries", func() {
+			var (
+				ActorID  = 300
+				TargetID = 100
+			)
+
+			suite.Setup(func(ctx context.Context, app *PermissionApp) {
+				app.Helper.AddRole(ctx, t, "editor")
+				app.Helper.AddKnownPermission(ctx, t, "doc:read")
+				app.Helper.AddRolePermission(ctx, t, "editor", "doc:read")
+
+				out1 := app.Service.AssignRole(ctx, &permission.AssignRoleInput{
+					TraceId:  "trace-seed-1",
+					UserID:   TargetID,
+					RoleName: permission.RoleMember,
+					ActorId:  ActorID,
+				})
+				assert.True(t, out1.Success)
+				out2 := app.Service.AssignRole(ctx, &permission.AssignRoleInput{
+					TraceId:  "trace-seed-2",
+					UserID:   TargetID,
+					RoleName: "editor",
+					ActorId:  ActorID,
+				})
+				assert.True(t, out2.Success)
+			})
+
+			suite.Run(t, "ListRoles table scenarios", func(t *testing.T, ctx context.Context, app *PermissionApp) {
+				for _, tc := range []struct {
+					name        string
+					traceId     string
+					wantSuccess bool
+					wantMessage string
+					wantCode    string
+				}{
+					{name: "lists seeded and custom roles", traceId: "trace-roles", wantSuccess: true, wantMessage: "Roles retrieved successfully"},
+					{name: "fails on empty TraceId", traceId: "", wantSuccess: false, wantMessage: "TraceId is mandatory", wantCode: permission.ErrorCodeValidation},
+				} {
+					out := app.Service.ListRoles(ctx, &permission.ListRolesInput{TraceId: tc.traceId})
+					assert.Equal(t, tc.wantSuccess, out.Success, tc.name)
+					assert.Equal(t, tc.wantMessage, out.Message, tc.name)
+					assert.Equal(t, tc.wantCode, out.ErrorCode, tc.name)
+					if tc.wantSuccess {
+						assert.GreaterOrEqual(t, len(out.Roles), 3, tc.name)
+					}
+				}
+			})
+
+			suite.Run(t, "ListPermissions table scenarios", func(t *testing.T, ctx context.Context, app *PermissionApp) {
+				for _, tc := range []struct {
+					name        string
+					traceId     string
+					wantSuccess bool
+					wantMessage string
+					wantCode    string
+				}{
+					{name: "lists catalog permissions", traceId: "trace-perms", wantSuccess: true, wantMessage: "Permissions retrieved successfully"},
+					{name: "fails on empty TraceId", traceId: "", wantSuccess: false, wantMessage: "TraceId is mandatory", wantCode: permission.ErrorCodeValidation},
+				} {
+					out := app.Service.ListPermissions(ctx, &permission.ListPermissionsInput{TraceId: tc.traceId})
+					assert.Equal(t, tc.wantSuccess, out.Success, tc.name)
+					assert.Equal(t, tc.wantMessage, out.Message, tc.name)
+					assert.Equal(t, tc.wantCode, out.ErrorCode, tc.name)
+					if tc.wantSuccess {
+						assert.Contains(t, out.Permissions, "doc:read", tc.name)
+					}
+				}
+			})
+
+			suite.Run(t, "GetUserRoles table scenarios", func(t *testing.T, ctx context.Context, app *PermissionApp) {
+				for _, tc := range []struct {
+					name        string
+					traceId     string
+					userID      int
+					wantSuccess bool
+					wantMessage string
+					wantCode    string
+					wantRoles   []string
+				}{
+					{name: "returns user roles sorted", traceId: "trace-uroles", userID: TargetID, wantSuccess: true, wantMessage: "User roles retrieved successfully", wantRoles: []string{"editor", "member"}},
+					{name: "returns empty slice for user without roles", traceId: "trace-none", userID: 99999, wantSuccess: true, wantMessage: "User roles retrieved successfully", wantRoles: []string{}},
+					{name: "fails on empty TraceId", traceId: "", userID: TargetID, wantSuccess: false, wantMessage: "TraceId is mandatory", wantCode: permission.ErrorCodeValidation},
+					{name: "fails on zero UserID", traceId: "trace-uid", userID: 0, wantSuccess: false, wantMessage: "User ID is mandatory", wantCode: permission.ErrorCodeValidation},
+				} {
+					out := app.Service.GetUserRoles(ctx, &permission.GetUserRolesInput{TraceId: tc.traceId, UserID: tc.userID})
+					assert.Equal(t, tc.wantSuccess, out.Success, tc.name)
+					assert.Equal(t, tc.wantMessage, out.Message, tc.name)
+					assert.Equal(t, tc.wantCode, out.ErrorCode, tc.name)
+					if tc.wantSuccess {
+						assert.Equal(t, tc.wantRoles, out.Roles, tc.name)
+					}
+				}
+			})
+
+			suite.Run(t, "ListPermissionAudit table scenarios", func(t *testing.T, ctx context.Context, app *PermissionApp) {
+				for _, tc := range []struct {
+					name        string
+					traceId     string
+					page        int
+					size        int
+					targetID    *int
+					wantSuccess bool
+					wantMessage string
+					wantTotal   int
+					wantPage    int
+					wantSize    int
+				}{
+					{name: "returns paginated audit filtered by target", traceId: "trace-audit", page: 1, size: 1, targetID: &TargetID, wantSuccess: true, wantMessage: "Permission audit retrieved successfully", wantTotal: 2, wantPage: 1, wantSize: 1},
+					{name: "clamps page<1 and size>100", traceId: "trace-clamp", page: 0, size: 500, targetID: &TargetID, wantSuccess: true, wantMessage: "Permission audit retrieved successfully", wantTotal: 2, wantPage: 1, wantSize: 100},
+					{name: "fails on empty TraceId", traceId: "", page: 1, size: 10, wantSuccess: false, wantMessage: "TraceId is mandatory"},
+				} {
+					out := app.Service.ListPermissionAudit(ctx, &permission.ListPermissionAuditInput{
+						TraceId:  tc.traceId,
+						Page:     tc.page,
+						Size:     tc.size,
+						TargetId: tc.targetID,
+					})
+					assert.Equal(t, tc.wantSuccess, out.Success, tc.name)
+					assert.Equal(t, tc.wantMessage, out.Message, tc.name)
+					if tc.wantSuccess {
+						assert.Equal(t, tc.wantTotal, out.Total, tc.name)
+						assert.Equal(t, tc.wantPage, out.Page, tc.name)
+						assert.Equal(t, tc.wantSize, out.Size, tc.name)
+					}
+				}
 			})
 		})
 	})

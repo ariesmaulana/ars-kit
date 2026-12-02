@@ -86,6 +86,45 @@ definitions:
       total_pages:
         type: integer
     type: object
+  user.PermissionAuditDTO:
+    properties:
+      action:
+        type: string
+      actor_id:
+        type: integer
+      created_at:
+        type: string
+      id:
+        type: integer
+      permission:
+        type: string
+      target_id:
+        type: integer
+    type: object
+  user.PermissionAuditListResponse:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/user.PermissionAuditDTO'
+        type: array
+      message:
+        type: string
+      pagination:
+        $ref: '#/definitions/user.PaginationResponse'
+      success:
+        type: boolean
+    type: object
+  user.PermissionListResponse:
+    properties:
+      data:
+        items:
+          type: string
+        type: array
+      message:
+        type: string
+      success:
+        type: boolean
+    type: object
   user.RefreshRequest:
     properties:
       refresh_token:
@@ -99,6 +138,7 @@ definitions:
         maxLength: 100
         type: string
       password:
+        maxLength: 72
         minLength: 12
         type: string
       username:
@@ -114,13 +154,38 @@ definitions:
   user.ResetPasswordRequest:
     properties:
       new_password:
-        minLength: 6
+        maxLength: 72
+        minLength: 12
         type: string
       token:
         type: string
     required:
     - new_password
     - token
+    type: object
+  user.RoleDTO:
+    properties:
+      created_at:
+        type: string
+      id:
+        type: integer
+      name:
+        type: string
+      permissions:
+        items:
+          type: string
+        type: array
+    type: object
+  user.RoleListResponse:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/user.RoleDTO'
+        type: array
+      message:
+        type: string
+      success:
+        type: boolean
     type: object
   user.SendVerificationRequest:
     properties:
@@ -132,13 +197,22 @@ definitions:
   user.UpdatePasswordRequest:
     properties:
       new_password:
-        minLength: 6
+        maxLength: 72
+        minLength: 12
         type: string
       old_password:
         type: string
     required:
     - new_password
     - old_password
+    type: object
+  user.UpdateProfileRequest:
+    properties:
+      full_name:
+        maxLength: 100
+        type: string
+    required:
+    - full_name
     type: object
   user.UpdateUserStatusRequest:
     properties:
@@ -151,7 +225,7 @@ definitions:
     properties:
       new_username:
         maxLength: 50
-        minLength: 3
+        minLength: 5
         type: string
     required:
     - new_username
@@ -164,10 +238,16 @@ definitions:
         type: string
       email:
         type: string
+      email_verified_at:
+        type: string
       full_name:
         type: string
       id:
         type: integer
+      last_login_at:
+        type: string
+      status:
+        type: string
       updated_at:
         type: string
       username:
@@ -190,6 +270,17 @@ definitions:
     properties:
       data:
         $ref: '#/definitions/user.UserDTO'
+      message:
+        type: string
+      success:
+        type: boolean
+    type: object
+  user.UserRolesResponse:
+    properties:
+      data:
+        items:
+          type: string
+        type: array
       message:
         type: string
       success:
@@ -327,6 +418,10 @@ paths:
           description: Forbidden
           schema:
             $ref: '#/definitions/user.UserResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/user.UserResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -336,14 +431,57 @@ paths:
       summary: Get a user by id
       tags:
       - users
+  /api/v1/users/{id}/roles:
+    get:
+      description: List the role names assigned to a user. Requires the super_user
+        permission.
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/user.UserRolesResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/user.UserRolesResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/user.UserRolesResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/user.UserRolesResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/user.UserRolesResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/user.UserRolesResponse'
+      security:
+      - BearerAuth: []
+      summary: Get user roles
+      tags:
+      - users
   /api/v1/users/{id}/status:
     put:
       consumes:
       - application/json
       description: |-
         Set a user's status to active, disabled, or suspended. Requires
-        the super_user permission. Disabling or suspending also revokes
-        all the target's active refresh tokens.
+        the super_user permission. Disabling or suspending also bumps
+        token_version and revokes all active refresh tokens so existing
+        sessions die immediately.
       parameters:
       - description: User ID
         in: path
@@ -386,6 +524,55 @@ paths:
       security:
       - BearerAuth: []
       summary: Update a user's status
+      tags:
+      - users
+  /api/v1/users/audit/permissions:
+    get:
+      description: List paginated permission grant/revoke audit entries with optional
+        target_id and actor_id filters. Requires the super_user permission.
+      parameters:
+      - description: Page (1-based, default 1)
+        in: query
+        name: page
+        type: integer
+      - description: Page size (default 20, max 100)
+        in: query
+        name: size
+        type: integer
+      - description: Filter by target user ID
+        in: query
+        name: target_id
+        type: integer
+      - description: Filter by actor user ID
+        in: query
+        name: actor_id
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/user.PermissionAuditListResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/user.PermissionAuditListResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/user.PermissionAuditListResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/user.PermissionAuditListResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/user.PermissionAuditListResponse'
+      security:
+      - BearerAuth: []
+      summary: List permission audit log
       tags:
       - users
   /api/v1/users/forgot-password:
@@ -491,6 +678,34 @@ paths:
       summary: Logout user
       tags:
       - users
+  /api/v1/users/permissions:
+    get:
+      description: List all catalog-registered permissions. Requires the super_user
+        permission.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/user.PermissionListResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/user.PermissionListResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/user.PermissionListResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/user.PermissionListResponse'
+      security:
+      - BearerAuth: []
+      summary: List catalog permissions
+      tags:
+      - users
   /api/v1/users/profile:
     get:
       consumes:
@@ -520,7 +735,87 @@ paths:
       summary: Get user profile
       tags:
       - users
+    put:
+      consumes:
+      - application/json
+      description: Update the authenticated user's full name
+      parameters:
+      - description: Profile update data
+        in: body
+        name: profile
+        required: true
+        schema:
+          $ref: '#/definitions/user.UpdateProfileRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/user.UserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/user.UserResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/user.UserResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/user.UserResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/user.UserResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/user.UserResponse'
+      security:
+      - BearerAuth: []
+      summary: Update profile
+      tags:
+      - users
   /api/v1/users/profile/avatar:
+    get:
+      description: |-
+        Fetch the authenticated user's profile photo. Serves the local
+        file directly when local storage is configured, or redirects to
+        a short-lived presigned URL when S3/R2 storage is configured.
+      produces:
+      - application/octet-stream
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: file
+        "307":
+          description: Temporary redirect to presigned avatar URL
+          schema:
+            type: string
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/user.AvatarUploadResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/user.AvatarUploadResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/user.AvatarUploadResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/user.AvatarUploadResponse'
+      security:
+      - BearerAuth: []
+      summary: Get profile avatar
+      tags:
+      - users
     put:
       consumes:
       - multipart/form-data
@@ -684,7 +979,8 @@ paths:
     post:
       consumes:
       - application/json
-      description: Create a new user account
+      description: Create a new user account and send a verification email. Does not
+        issue auth tokens until the email is verified.
       parameters:
       - description: User registration data
         in: body
@@ -738,6 +1034,34 @@ paths:
           schema:
             $ref: '#/definitions/user.MessageResponse'
       summary: Reset password with token
+      tags:
+      - users
+  /api/v1/users/roles:
+    get:
+      description: List all roles along with their assigned permissions. Requires
+        the super_user permission.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/user.RoleListResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/user.RoleListResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/user.RoleListResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/user.RoleListResponse'
+      security:
+      - BearerAuth: []
+      summary: List RBAC roles
       tags:
       - users
   /api/v1/users/roles/assign:

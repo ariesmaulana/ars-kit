@@ -57,6 +57,18 @@ type ServiceFake struct {
 	forgotPasswordReturnsOnCall map[int]struct {
 		result1 *user.ForgotPasswordOutput
 	}
+	GetAvatarStub        func(context.Context, *user.GetAvatarInput) *user.GetAvatarOutput
+	getAvatarMutex       sync.RWMutex
+	getAvatarArgsForCall []struct {
+		arg1 context.Context
+		arg2 *user.GetAvatarInput
+	}
+	getAvatarReturns struct {
+		result1 *user.GetAvatarOutput
+	}
+	getAvatarReturnsOnCall map[int]struct {
+		result1 *user.GetAvatarOutput
+	}
 	GetProfileByIdStub        func(context.Context, *user.GetProfileByIdInput) *user.GetProfileByIdOutput
 	getProfileByIdMutex       sync.RWMutex
 	getProfileByIdArgsForCall []struct {
@@ -80,6 +92,54 @@ type ServiceFake struct {
 	}
 	getUserReturnsOnCall map[int]struct {
 		result1 *user.GetUserOutput
+	}
+	GetUserRolesStub        func(context.Context, *user.GetUserRolesInput) *user.GetUserRolesOutput
+	getUserRolesMutex       sync.RWMutex
+	getUserRolesArgsForCall []struct {
+		arg1 context.Context
+		arg2 *user.GetUserRolesInput
+	}
+	getUserRolesReturns struct {
+		result1 *user.GetUserRolesOutput
+	}
+	getUserRolesReturnsOnCall map[int]struct {
+		result1 *user.GetUserRolesOutput
+	}
+	ListPermissionAuditStub        func(context.Context, *user.ListPermissionAuditInput) *user.ListPermissionAuditOutput
+	listPermissionAuditMutex       sync.RWMutex
+	listPermissionAuditArgsForCall []struct {
+		arg1 context.Context
+		arg2 *user.ListPermissionAuditInput
+	}
+	listPermissionAuditReturns struct {
+		result1 *user.ListPermissionAuditOutput
+	}
+	listPermissionAuditReturnsOnCall map[int]struct {
+		result1 *user.ListPermissionAuditOutput
+	}
+	ListPermissionsStub        func(context.Context, *user.ListPermissionsInput) *user.ListPermissionsOutput
+	listPermissionsMutex       sync.RWMutex
+	listPermissionsArgsForCall []struct {
+		arg1 context.Context
+		arg2 *user.ListPermissionsInput
+	}
+	listPermissionsReturns struct {
+		result1 *user.ListPermissionsOutput
+	}
+	listPermissionsReturnsOnCall map[int]struct {
+		result1 *user.ListPermissionsOutput
+	}
+	ListRolesStub        func(context.Context, *user.ListRolesInput) *user.ListRolesOutput
+	listRolesMutex       sync.RWMutex
+	listRolesArgsForCall []struct {
+		arg1 context.Context
+		arg2 *user.ListRolesInput
+	}
+	listRolesReturns struct {
+		result1 *user.ListRolesOutput
+	}
+	listRolesReturnsOnCall map[int]struct {
+		result1 *user.ListRolesOutput
 	}
 	ListUsersStub        func(context.Context, *user.ListUsersInput) *user.ListUsersOutput
 	listUsersMutex       sync.RWMutex
@@ -200,6 +260,18 @@ type ServiceFake struct {
 	}
 	updatePasswordReturnsOnCall map[int]struct {
 		result1 *user.UpdatePasswordOutput
+	}
+	UpdateProfileStub        func(context.Context, *user.UpdateProfileInput) *user.UpdateProfileOutput
+	updateProfileMutex       sync.RWMutex
+	updateProfileArgsForCall []struct {
+		arg1 context.Context
+		arg2 *user.UpdateProfileInput
+	}
+	updateProfileReturns struct {
+		result1 *user.UpdateProfileOutput
+	}
+	updateProfileReturnsOnCall map[int]struct {
+		result1 *user.UpdateProfileOutput
 	}
 	UpdateUserStatusStub        func(context.Context, *user.UpdateUserStatusInput) *user.UpdateUserStatusOutput
 	updateUserStatusMutex       sync.RWMutex
@@ -501,6 +573,68 @@ func (fake *ServiceFake) ForgotPasswordReturnsOnCall(i int, result1 *user.Forgot
 	}{result1}
 }
 
+func (fake *ServiceFake) GetAvatar(arg1 context.Context, arg2 *user.GetAvatarInput) *user.GetAvatarOutput {
+	fake.getAvatarMutex.Lock()
+	ret, specificReturn := fake.getAvatarReturnsOnCall[len(fake.getAvatarArgsForCall)]
+	fake.getAvatarArgsForCall = append(fake.getAvatarArgsForCall, struct {
+		arg1 context.Context
+		arg2 *user.GetAvatarInput
+	}{arg1, arg2})
+	stub := fake.GetAvatarStub
+	fakeReturns := fake.getAvatarReturns
+	fake.recordInvocation("GetAvatar", []interface{}{arg1, arg2})
+	fake.getAvatarMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *ServiceFake) GetAvatarCallCount() int {
+	fake.getAvatarMutex.RLock()
+	defer fake.getAvatarMutex.RUnlock()
+	return len(fake.getAvatarArgsForCall)
+}
+
+func (fake *ServiceFake) GetAvatarCalls(stub func(context.Context, *user.GetAvatarInput) *user.GetAvatarOutput) {
+	fake.getAvatarMutex.Lock()
+	defer fake.getAvatarMutex.Unlock()
+	fake.GetAvatarStub = stub
+}
+
+func (fake *ServiceFake) GetAvatarArgsForCall(i int) (context.Context, *user.GetAvatarInput) {
+	fake.getAvatarMutex.RLock()
+	defer fake.getAvatarMutex.RUnlock()
+	argsForCall := fake.getAvatarArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *ServiceFake) GetAvatarReturns(result1 *user.GetAvatarOutput) {
+	fake.getAvatarMutex.Lock()
+	defer fake.getAvatarMutex.Unlock()
+	fake.GetAvatarStub = nil
+	fake.getAvatarReturns = struct {
+		result1 *user.GetAvatarOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) GetAvatarReturnsOnCall(i int, result1 *user.GetAvatarOutput) {
+	fake.getAvatarMutex.Lock()
+	defer fake.getAvatarMutex.Unlock()
+	fake.GetAvatarStub = nil
+	if fake.getAvatarReturnsOnCall == nil {
+		fake.getAvatarReturnsOnCall = make(map[int]struct {
+			result1 *user.GetAvatarOutput
+		})
+	}
+	fake.getAvatarReturnsOnCall[i] = struct {
+		result1 *user.GetAvatarOutput
+	}{result1}
+}
+
 func (fake *ServiceFake) GetProfileById(arg1 context.Context, arg2 *user.GetProfileByIdInput) *user.GetProfileByIdOutput {
 	fake.getProfileByIdMutex.Lock()
 	ret, specificReturn := fake.getProfileByIdReturnsOnCall[len(fake.getProfileByIdArgsForCall)]
@@ -622,6 +756,254 @@ func (fake *ServiceFake) GetUserReturnsOnCall(i int, result1 *user.GetUserOutput
 	}
 	fake.getUserReturnsOnCall[i] = struct {
 		result1 *user.GetUserOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) GetUserRoles(arg1 context.Context, arg2 *user.GetUserRolesInput) *user.GetUserRolesOutput {
+	fake.getUserRolesMutex.Lock()
+	ret, specificReturn := fake.getUserRolesReturnsOnCall[len(fake.getUserRolesArgsForCall)]
+	fake.getUserRolesArgsForCall = append(fake.getUserRolesArgsForCall, struct {
+		arg1 context.Context
+		arg2 *user.GetUserRolesInput
+	}{arg1, arg2})
+	stub := fake.GetUserRolesStub
+	fakeReturns := fake.getUserRolesReturns
+	fake.recordInvocation("GetUserRoles", []interface{}{arg1, arg2})
+	fake.getUserRolesMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *ServiceFake) GetUserRolesCallCount() int {
+	fake.getUserRolesMutex.RLock()
+	defer fake.getUserRolesMutex.RUnlock()
+	return len(fake.getUserRolesArgsForCall)
+}
+
+func (fake *ServiceFake) GetUserRolesCalls(stub func(context.Context, *user.GetUserRolesInput) *user.GetUserRolesOutput) {
+	fake.getUserRolesMutex.Lock()
+	defer fake.getUserRolesMutex.Unlock()
+	fake.GetUserRolesStub = stub
+}
+
+func (fake *ServiceFake) GetUserRolesArgsForCall(i int) (context.Context, *user.GetUserRolesInput) {
+	fake.getUserRolesMutex.RLock()
+	defer fake.getUserRolesMutex.RUnlock()
+	argsForCall := fake.getUserRolesArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *ServiceFake) GetUserRolesReturns(result1 *user.GetUserRolesOutput) {
+	fake.getUserRolesMutex.Lock()
+	defer fake.getUserRolesMutex.Unlock()
+	fake.GetUserRolesStub = nil
+	fake.getUserRolesReturns = struct {
+		result1 *user.GetUserRolesOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) GetUserRolesReturnsOnCall(i int, result1 *user.GetUserRolesOutput) {
+	fake.getUserRolesMutex.Lock()
+	defer fake.getUserRolesMutex.Unlock()
+	fake.GetUserRolesStub = nil
+	if fake.getUserRolesReturnsOnCall == nil {
+		fake.getUserRolesReturnsOnCall = make(map[int]struct {
+			result1 *user.GetUserRolesOutput
+		})
+	}
+	fake.getUserRolesReturnsOnCall[i] = struct {
+		result1 *user.GetUserRolesOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) ListPermissionAudit(arg1 context.Context, arg2 *user.ListPermissionAuditInput) *user.ListPermissionAuditOutput {
+	fake.listPermissionAuditMutex.Lock()
+	ret, specificReturn := fake.listPermissionAuditReturnsOnCall[len(fake.listPermissionAuditArgsForCall)]
+	fake.listPermissionAuditArgsForCall = append(fake.listPermissionAuditArgsForCall, struct {
+		arg1 context.Context
+		arg2 *user.ListPermissionAuditInput
+	}{arg1, arg2})
+	stub := fake.ListPermissionAuditStub
+	fakeReturns := fake.listPermissionAuditReturns
+	fake.recordInvocation("ListPermissionAudit", []interface{}{arg1, arg2})
+	fake.listPermissionAuditMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *ServiceFake) ListPermissionAuditCallCount() int {
+	fake.listPermissionAuditMutex.RLock()
+	defer fake.listPermissionAuditMutex.RUnlock()
+	return len(fake.listPermissionAuditArgsForCall)
+}
+
+func (fake *ServiceFake) ListPermissionAuditCalls(stub func(context.Context, *user.ListPermissionAuditInput) *user.ListPermissionAuditOutput) {
+	fake.listPermissionAuditMutex.Lock()
+	defer fake.listPermissionAuditMutex.Unlock()
+	fake.ListPermissionAuditStub = stub
+}
+
+func (fake *ServiceFake) ListPermissionAuditArgsForCall(i int) (context.Context, *user.ListPermissionAuditInput) {
+	fake.listPermissionAuditMutex.RLock()
+	defer fake.listPermissionAuditMutex.RUnlock()
+	argsForCall := fake.listPermissionAuditArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *ServiceFake) ListPermissionAuditReturns(result1 *user.ListPermissionAuditOutput) {
+	fake.listPermissionAuditMutex.Lock()
+	defer fake.listPermissionAuditMutex.Unlock()
+	fake.ListPermissionAuditStub = nil
+	fake.listPermissionAuditReturns = struct {
+		result1 *user.ListPermissionAuditOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) ListPermissionAuditReturnsOnCall(i int, result1 *user.ListPermissionAuditOutput) {
+	fake.listPermissionAuditMutex.Lock()
+	defer fake.listPermissionAuditMutex.Unlock()
+	fake.ListPermissionAuditStub = nil
+	if fake.listPermissionAuditReturnsOnCall == nil {
+		fake.listPermissionAuditReturnsOnCall = make(map[int]struct {
+			result1 *user.ListPermissionAuditOutput
+		})
+	}
+	fake.listPermissionAuditReturnsOnCall[i] = struct {
+		result1 *user.ListPermissionAuditOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) ListPermissions(arg1 context.Context, arg2 *user.ListPermissionsInput) *user.ListPermissionsOutput {
+	fake.listPermissionsMutex.Lock()
+	ret, specificReturn := fake.listPermissionsReturnsOnCall[len(fake.listPermissionsArgsForCall)]
+	fake.listPermissionsArgsForCall = append(fake.listPermissionsArgsForCall, struct {
+		arg1 context.Context
+		arg2 *user.ListPermissionsInput
+	}{arg1, arg2})
+	stub := fake.ListPermissionsStub
+	fakeReturns := fake.listPermissionsReturns
+	fake.recordInvocation("ListPermissions", []interface{}{arg1, arg2})
+	fake.listPermissionsMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *ServiceFake) ListPermissionsCallCount() int {
+	fake.listPermissionsMutex.RLock()
+	defer fake.listPermissionsMutex.RUnlock()
+	return len(fake.listPermissionsArgsForCall)
+}
+
+func (fake *ServiceFake) ListPermissionsCalls(stub func(context.Context, *user.ListPermissionsInput) *user.ListPermissionsOutput) {
+	fake.listPermissionsMutex.Lock()
+	defer fake.listPermissionsMutex.Unlock()
+	fake.ListPermissionsStub = stub
+}
+
+func (fake *ServiceFake) ListPermissionsArgsForCall(i int) (context.Context, *user.ListPermissionsInput) {
+	fake.listPermissionsMutex.RLock()
+	defer fake.listPermissionsMutex.RUnlock()
+	argsForCall := fake.listPermissionsArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *ServiceFake) ListPermissionsReturns(result1 *user.ListPermissionsOutput) {
+	fake.listPermissionsMutex.Lock()
+	defer fake.listPermissionsMutex.Unlock()
+	fake.ListPermissionsStub = nil
+	fake.listPermissionsReturns = struct {
+		result1 *user.ListPermissionsOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) ListPermissionsReturnsOnCall(i int, result1 *user.ListPermissionsOutput) {
+	fake.listPermissionsMutex.Lock()
+	defer fake.listPermissionsMutex.Unlock()
+	fake.ListPermissionsStub = nil
+	if fake.listPermissionsReturnsOnCall == nil {
+		fake.listPermissionsReturnsOnCall = make(map[int]struct {
+			result1 *user.ListPermissionsOutput
+		})
+	}
+	fake.listPermissionsReturnsOnCall[i] = struct {
+		result1 *user.ListPermissionsOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) ListRoles(arg1 context.Context, arg2 *user.ListRolesInput) *user.ListRolesOutput {
+	fake.listRolesMutex.Lock()
+	ret, specificReturn := fake.listRolesReturnsOnCall[len(fake.listRolesArgsForCall)]
+	fake.listRolesArgsForCall = append(fake.listRolesArgsForCall, struct {
+		arg1 context.Context
+		arg2 *user.ListRolesInput
+	}{arg1, arg2})
+	stub := fake.ListRolesStub
+	fakeReturns := fake.listRolesReturns
+	fake.recordInvocation("ListRoles", []interface{}{arg1, arg2})
+	fake.listRolesMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *ServiceFake) ListRolesCallCount() int {
+	fake.listRolesMutex.RLock()
+	defer fake.listRolesMutex.RUnlock()
+	return len(fake.listRolesArgsForCall)
+}
+
+func (fake *ServiceFake) ListRolesCalls(stub func(context.Context, *user.ListRolesInput) *user.ListRolesOutput) {
+	fake.listRolesMutex.Lock()
+	defer fake.listRolesMutex.Unlock()
+	fake.ListRolesStub = stub
+}
+
+func (fake *ServiceFake) ListRolesArgsForCall(i int) (context.Context, *user.ListRolesInput) {
+	fake.listRolesMutex.RLock()
+	defer fake.listRolesMutex.RUnlock()
+	argsForCall := fake.listRolesArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *ServiceFake) ListRolesReturns(result1 *user.ListRolesOutput) {
+	fake.listRolesMutex.Lock()
+	defer fake.listRolesMutex.Unlock()
+	fake.ListRolesStub = nil
+	fake.listRolesReturns = struct {
+		result1 *user.ListRolesOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) ListRolesReturnsOnCall(i int, result1 *user.ListRolesOutput) {
+	fake.listRolesMutex.Lock()
+	defer fake.listRolesMutex.Unlock()
+	fake.ListRolesStub = nil
+	if fake.listRolesReturnsOnCall == nil {
+		fake.listRolesReturnsOnCall = make(map[int]struct {
+			result1 *user.ListRolesOutput
+		})
+	}
+	fake.listRolesReturnsOnCall[i] = struct {
+		result1 *user.ListRolesOutput
 	}{result1}
 }
 
@@ -1242,6 +1624,68 @@ func (fake *ServiceFake) UpdatePasswordReturnsOnCall(i int, result1 *user.Update
 	}
 	fake.updatePasswordReturnsOnCall[i] = struct {
 		result1 *user.UpdatePasswordOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) UpdateProfile(arg1 context.Context, arg2 *user.UpdateProfileInput) *user.UpdateProfileOutput {
+	fake.updateProfileMutex.Lock()
+	ret, specificReturn := fake.updateProfileReturnsOnCall[len(fake.updateProfileArgsForCall)]
+	fake.updateProfileArgsForCall = append(fake.updateProfileArgsForCall, struct {
+		arg1 context.Context
+		arg2 *user.UpdateProfileInput
+	}{arg1, arg2})
+	stub := fake.UpdateProfileStub
+	fakeReturns := fake.updateProfileReturns
+	fake.recordInvocation("UpdateProfile", []interface{}{arg1, arg2})
+	fake.updateProfileMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2)
+	}
+	if specificReturn {
+		return ret.result1
+	}
+	return fakeReturns.result1
+}
+
+func (fake *ServiceFake) UpdateProfileCallCount() int {
+	fake.updateProfileMutex.RLock()
+	defer fake.updateProfileMutex.RUnlock()
+	return len(fake.updateProfileArgsForCall)
+}
+
+func (fake *ServiceFake) UpdateProfileCalls(stub func(context.Context, *user.UpdateProfileInput) *user.UpdateProfileOutput) {
+	fake.updateProfileMutex.Lock()
+	defer fake.updateProfileMutex.Unlock()
+	fake.UpdateProfileStub = stub
+}
+
+func (fake *ServiceFake) UpdateProfileArgsForCall(i int) (context.Context, *user.UpdateProfileInput) {
+	fake.updateProfileMutex.RLock()
+	defer fake.updateProfileMutex.RUnlock()
+	argsForCall := fake.updateProfileArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2
+}
+
+func (fake *ServiceFake) UpdateProfileReturns(result1 *user.UpdateProfileOutput) {
+	fake.updateProfileMutex.Lock()
+	defer fake.updateProfileMutex.Unlock()
+	fake.UpdateProfileStub = nil
+	fake.updateProfileReturns = struct {
+		result1 *user.UpdateProfileOutput
+	}{result1}
+}
+
+func (fake *ServiceFake) UpdateProfileReturnsOnCall(i int, result1 *user.UpdateProfileOutput) {
+	fake.updateProfileMutex.Lock()
+	defer fake.updateProfileMutex.Unlock()
+	fake.UpdateProfileStub = nil
+	if fake.updateProfileReturnsOnCall == nil {
+		fake.updateProfileReturnsOnCall = make(map[int]struct {
+			result1 *user.UpdateProfileOutput
+		})
+	}
+	fake.updateProfileReturnsOnCall[i] = struct {
+		result1 *user.UpdateProfileOutput
 	}{result1}
 }
 

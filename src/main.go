@@ -57,17 +57,22 @@ func main() {
 		serve(conf, app)
 	case "worker":
 		worker(conf, app)
+	case "prune":
+		prune(conf, app)
 	default:
 		usage(os.Args[1])
 		os.Exit(2)
 	}
 }
 
-// App holds every constructed service, shared by the serve and worker
+// App holds every constructed service, shared by the serve, worker, and prune
 // commands. Adding a module is one field here + one line in buildApp.
 type App struct {
+	DB             *database.PostgresDB
 	WorkflowEngine *workflow.Engine
+	WorkflowStore  workflow.Store
 
+	UserStorage    user.Storage
 	UserService    user.Service
 	UserJWTService *user.JWTService
 
@@ -109,7 +114,8 @@ func buildApp(conf *config.Config, db *database.PostgresDB) *App {
 	// Workflow engine — PostgreSQL-backed multi-step background jobs. Business
 	// code enqueues jobs through the package-level workflow.Register; the
 	// worker command executes them.
-	workflowEngine := workflow.NewEngine(workflow.NewStore(db.Pool), workflow.Config{
+	workflowStore := workflow.NewStore(db.Pool)
+	workflowEngine := workflow.NewEngine(workflowStore, workflow.Config{
 		Workers:         conf.WorkflowWorkers,
 		PollInterval:    time.Duration(conf.WorkflowPollIntervalSec) * time.Second,
 		StaleTimeout:    time.Duration(conf.WorkflowStaleTimeoutMin) * time.Minute,
@@ -150,14 +156,20 @@ func buildApp(conf *config.Config, db *database.PostgresDB) *App {
 	// The middleware token-version loader rejects access tokens minted before
 	// a password change, which bumps users.token_version.
 	jwtService := user.NewJWTService(user.JWTConfig{
-		SecretKey:       conf.JWTSecret,
-		ExpirationHours: 24,
-		CookieName:      "auth_token",
-		CookieDomain:    "",
-		CookieSecure:    conf.AppEnv == "production", // Secure cookies in production (HTTPS only)
-		CookieHTTPOnly:  true,
+		SecretKey:              conf.JWTSecret,
+		ExpirationMinutes:      conf.JWTAccessExpiryMinutes,
+		RefreshExpirationHours: conf.JWTRefreshExpiryHours,
+		CookieName:             "auth_token",
+		CookieDomain:           conf.CookieDomain,
+		CookieSecure:           conf.AppEnv == "production", // Secure cookies in production (HTTPS only)
+		CookieHTTPOnly:         true,
 	})
 	jwtService.SetTokenVersionLoader(userStorage.GetUserTokenVersion)
+
+	localAvatarDir := ""
+	if upload.StorageKind(conf.UploadStorage) == upload.StorageLocal {
+		localAvatarDir = conf.UploadLocalBaseDir
+	}
 
 	userService := user.NewService(userStorage, permissionService, user.LoginThrottleConfig{
 		MaxFailedAttempts: conf.LoginMaxFailedAttempts,
@@ -166,7 +178,11 @@ func buildApp(conf *config.Config, db *database.PostgresDB) *App {
 	}, jwtService, user.EmailConfig{
 		AppURL:      conf.AppURL,
 		TokenExpiry: time.Duration(conf.EmailTokenExpiryHours) * time.Hour,
-	}, conf.UploadStagingDir)
+	}, user.AvatarConfig{
+		StagingDir:   conf.UploadStagingDir,
+		Uploader:     avatarUploader,
+		LocalBaseDir: localAvatarDir,
+	})
 
 	// Register workflow definitions that depend on app modules, then install
 	// the engine for the package-level workflow.Register.
@@ -177,7 +193,10 @@ func buildApp(conf *config.Config, db *database.PostgresDB) *App {
 	workflow.SetDefault(workflowEngine)
 
 	return &App{
+		DB:             db,
 		WorkflowEngine: workflowEngine,
+		WorkflowStore:  workflowStore,
+		UserStorage:    userStorage,
 		UserService:    userService,
 		UserJWTService: jwtService,
 		EmailSender:    emailSender,
@@ -190,6 +209,7 @@ func serve(conf *config.Config, app *App) {
 	// Initialize Echo
 	e := echo.New()
 	e.HideBanner = true
+	configureIPExtractor(e, conf.TrustedProxyMode)
 
 	// Middleware
 	e.Use(middleware.Logger())
@@ -198,8 +218,14 @@ func serve(conf *config.Config, app *App) {
 	// Security headers
 	e.Use(appmw.SecurityHeaders())
 
-	// Limit request body size to 1MB to prevent resource exhaustion
-	e.Use(middleware.BodyLimit("1M"))
+	// Limit request body size to 1MB to prevent resource exhaustion (skip avatar
+	// upload route, which enforces its own 3M multipart limit).
+	e.Use(middleware.BodyLimitWithConfig(middleware.BodyLimitConfig{
+		Limit: "1M",
+		Skipper: func(c echo.Context) bool {
+			return c.Request().Method == http.MethodPut && c.Request().URL.Path == "/api/v1/users/profile/avatar"
+		},
+	}))
 
 	// Global rate limiting: 20 req/s per IP with burst of 40
 	e.Use(middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
@@ -220,17 +246,19 @@ func serve(conf *config.Config, app *App) {
 
 	// CORS configuration - security-focused
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins:     []string{conf.CORSAllowOrigin},
+		AllowOrigins:     conf.CORSAllowOrigins(),
 		AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete},
 		AllowHeaders:     []string{echo.HeaderOrigin, echo.HeaderContentType, echo.HeaderAccept, echo.HeaderAuthorization},
 		AllowCredentials: true,
 		MaxAge:           300,
 	}))
 
-	// Health check route
-	e.GET("/health", func(c echo.Context) error {
-		return c.String(http.StatusOK, "alive")
-	})
+	// Liveness and readiness routes
+	var ping func(ctx context.Context) error
+	if app.DB != nil {
+		ping = app.DB.Ping
+	}
+	registerHealthRoutes(e, ping)
 
 	jwtService := app.UserJWTService
 	userHandler := user.NewHandler(app.UserService, jwtService)
@@ -318,11 +346,103 @@ func worker(conf *config.Config, app *App) {
 	log.Info().Msg("Worker exited properly")
 }
 
+func registerHealthRoutes(e *echo.Echo, ping func(ctx context.Context) error) {
+	e.GET("/live", func(c echo.Context) error {
+		return c.JSON(http.StatusOK, map[string]string{"status": "alive"})
+	})
+
+	readiness := func(okStatus string) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			if ping == nil {
+				return c.JSON(http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+			}
+			ctx, cancel := context.WithTimeout(c.Request().Context(), 3*time.Second)
+			defer cancel()
+			if err := ping(ctx); err != nil {
+				return c.JSON(http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+			}
+			return c.JSON(http.StatusOK, map[string]string{"status": okStatus})
+		}
+	}
+
+	e.GET("/ready", readiness("ready"))
+	e.GET("/health", readiness("ok"))
+}
+
+// PruneResult holds the row counts removed by one retention sweep.
+type PruneResult struct {
+	RefreshTokensDeleted int64
+	EmailTokensDeleted   int64
+	WorkflowJobsDeleted  int64
+}
+
+func runPrune(ctx context.Context, now time.Time, tokenRetention, workflowRetention time.Duration, userStorage user.Storage, wfStore workflow.Store) (PruneResult, error) {
+	var res PruneResult
+	tokenCutoff := now.Add(-tokenRetention)
+	workflowCutoff := now.Add(-workflowRetention)
+
+	tx, err := userStorage.BeginTx(ctx)
+	if err != nil {
+		return res, fmt.Errorf("begin prune tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	res.RefreshTokensDeleted, err = tx.PruneRefreshTokens(ctx, tokenCutoff)
+	if err != nil {
+		return res, fmt.Errorf("prune refresh tokens: %w", err)
+	}
+	res.EmailTokensDeleted, err = tx.PruneEmailTokens(ctx, tokenCutoff)
+	if err != nil {
+		return res, fmt.Errorf("prune email tokens: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return res, fmt.Errorf("commit token prune tx: %w", err)
+	}
+
+	res.WorkflowJobsDeleted, err = wfStore.PruneTerminalJobs(ctx, workflowCutoff)
+	if err != nil {
+		return res, fmt.Errorf("prune workflow jobs: %w", err)
+	}
+
+	return res, nil
+}
+
+func prune(conf *config.Config, app *App) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	tokenRetention := time.Duration(conf.RetentionTokenDays) * 24 * time.Hour
+	workflowRetention := time.Duration(conf.RetentionWorkflowDays) * 24 * time.Hour
+
+	res, err := runPrune(ctx, time.Now().UTC(), tokenRetention, workflowRetention, app.UserStorage, app.WorkflowStore)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Retention prune failed")
+	}
+
+	log.Info().
+		Int64("refreshTokensDeleted", res.RefreshTokensDeleted).
+		Int64("emailTokensDeleted", res.EmailTokensDeleted).
+		Int64("workflowJobsDeleted", res.WorkflowJobsDeleted).
+		Msg("Retention prune completed")
+}
+
+func configureIPExtractor(e *echo.Echo, mode string) {
+	switch mode {
+	case "xff":
+		e.IPExtractor = echo.ExtractIPFromXFFHeader()
+	case "real-ip":
+		e.IPExtractor = echo.ExtractIPFromRealIPHeader()
+	default:
+		e.IPExtractor = echo.ExtractIPDirect()
+	}
+}
+
 func usage(cmd string) {
 	if cmd != "" {
 		fmt.Fprintf(os.Stderr, "ars-kit: unknown command %q\n", cmd)
 	}
-	fmt.Fprintln(os.Stderr, "usage: ars-kit <serve|worker>")
+	fmt.Fprintln(os.Stderr, "usage: ars-kit <serve|worker|prune>")
 	fmt.Fprintln(os.Stderr, "  serve   run the HTTP server (enqueues workflow jobs)")
 	fmt.Fprintln(os.Stderr, "  worker  run the workflow engine workers")
+	fmt.Fprintln(os.Stderr, "  prune   prune expired tokens and old terminal workflow jobs")
 }

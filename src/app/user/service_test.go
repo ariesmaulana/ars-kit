@@ -33,6 +33,13 @@ func (f *sendEmailCapture) SendText(_ context.Context, msg email.EmailMessage) e
 	return nil
 }
 
+func (f *sendEmailCapture) SendHTML(_ context.Context, msg email.EmailMessage) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, msg)
+	return nil
+}
+
 func TestUserRegister(t *testing.T) {
 	RunTest(t, func(t *testing.T, suite *TestSuite) {
 		suite.Describe(t, "User Register", func() {
@@ -44,10 +51,11 @@ func TestUserRegister(t *testing.T) {
 				password string
 			}
 			type expected struct {
-				success        bool
-				message        string
-				userCreated    bool
-				workflowQueued bool
+				success           bool
+				message           string
+				userCreated       bool
+				workflowQueued    bool
+				expectedCountMock int
 			}
 
 			type testRow struct {
@@ -67,6 +75,15 @@ func TestUserRegister(t *testing.T) {
 					}
 					return '_'
 				}, r.name)
+
+				counter := &testsuite.Counter{}
+				app.PermissionSvcMock.AssignRoleStub = func(_ context.Context, in *permission.AssignRoleInput) *permission.AssignRoleOutput {
+					assert.Equal(t, permission.RoleMember, in.RoleName, r.name)
+					assert.Equal(t, 0, in.ActorId, r.name)
+					assert.Greater(t, in.UserID, 0, r.name)
+					counter.Inc()
+					return createSuccessfulAssign()
+				}
 
 				// The service enqueues through the global default engine,
 				// so install one bound to this scenario's pool and hold
@@ -94,6 +111,7 @@ func TestUserRegister(t *testing.T) {
 
 				assert.Equal(t, r.expected.success, output.Success, r.name)
 				assert.Equal(t, r.expected.message, output.Message, r.name)
+				assert.Equal(t, r.expected.expectedCountMock, counter.Total(), r.name+" - assign role call count")
 
 				// Register must really enqueue the verification email job.
 				expectedQueued := 0
@@ -108,7 +126,9 @@ func TestUserRegister(t *testing.T) {
 					return
 				}
 
-				// For successful registration
+				// For successful registration: no auth tokens are issued until email verification.
+				assert.Empty(t, output.AccessToken, r.name)
+				assert.Empty(t, output.RefreshToken, r.name)
 				assert.Equal(t, len(initialUsers)+1, len(afterUsers), r.name)
 				assert.NotZero(t, output.User.Id, r.name)
 				assert.Equal(t, r.input.username, output.User.Username, r.name)
@@ -141,10 +161,11 @@ func TestUserRegister(t *testing.T) {
 							password: "password12345",
 						},
 						expected: &expected{
-							success:        true,
-							message:        "User registered successfully",
-							userCreated:    true,
-							workflowQueued: true,
+							success:           true,
+							message:           "User registered successfully",
+							userCreated:       true,
+							workflowQueued:    true,
+							expectedCountMock: 1,
 						},
 					},
 					{
@@ -156,10 +177,11 @@ func TestUserRegister(t *testing.T) {
 							password: "password12345",
 						},
 						expected: &expected{
-							success:        true,
-							message:        "User registered successfully",
-							userCreated:    true,
-							workflowQueued: true,
+							success:           true,
+							message:           "User registered successfully",
+							userCreated:       true,
+							workflowQueued:    true,
+							expectedCountMock: 1,
 						},
 					},
 					{
@@ -171,10 +193,11 @@ func TestUserRegister(t *testing.T) {
 							password: "pass12345678",
 						},
 						expected: &expected{
-							success:        true,
-							message:        "User registered successfully",
-							userCreated:    true,
-							workflowQueued: true,
+							success:           true,
+							message:           "User registered successfully",
+							userCreated:       true,
+							workflowQueued:    true,
+							expectedCountMock: 1,
 						},
 					},
 					{
@@ -186,10 +209,11 @@ func TestUserRegister(t *testing.T) {
 							password: "password12345",
 						},
 						expected: &expected{
-							success:        true,
-							message:        "User registered successfully",
-							userCreated:    true,
-							workflowQueued: true,
+							success:           true,
+							message:           "User registered successfully",
+							userCreated:       true,
+							workflowQueued:    true,
+							expectedCountMock: 1,
 						},
 					},
 					{
@@ -201,10 +225,11 @@ func TestUserRegister(t *testing.T) {
 							password: "password12345",
 						},
 						expected: &expected{
-							success:        true,
-							message:        "User registered successfully",
-							userCreated:    true,
-							workflowQueued: true,
+							success:           true,
+							message:           "User registered successfully",
+							userCreated:       true,
+							workflowQueued:    true,
+							expectedCountMock: 1,
 						},
 					},
 
@@ -380,6 +405,21 @@ func TestUserRegister(t *testing.T) {
 							workflowQueued: false,
 						},
 					},
+					{
+						name: "Should fail when password exceeds 72 bytes",
+						input: &input{
+							username: "testuser73",
+							email:    "test73@example.com",
+							fullName: "Test User",
+							password: strings.Repeat("p", 73),
+						},
+						expected: &expected{
+							success:        false,
+							message:        "Password must be at most 72 bytes long",
+							userCreated:    false,
+							workflowQueued: false,
+						},
+					},
 
 					// ===== Validation Tests: FullName =====
 					{
@@ -468,6 +508,10 @@ func TestUserLogin(t *testing.T) {
 						app.Helper.SetLastLoginAt(ctx, t, insertedUser.Id, *userData.LastLoginAt)
 					}
 				}
+				hashed, err := hashPassword("password123")
+				assert.Nil(t, err)
+				unverified := app.Helper.InsertUnverifiedUser(ctx, t, "unverifieduser", "unverified@example.com", "Unverified User", hashed)
+				Users = append(Users, DataUser{Idx: 3, Id: unverified.Id, Username: unverified.Username, Email: unverified.Email, FullName: unverified.FullName, Password: "password123", Status: user.UserStatusActive})
 			})
 
 			runtest := func(t *testing.T, app *UserApp, r *testRow) {
@@ -614,7 +658,7 @@ func TestUserLogin(t *testing.T) {
 						},
 					},
 					{
-						name: "Should fail when account is disabled",
+						name: "Should fail when account is disabled with valid password",
 						input: &input{
 							uid:      Users[2].Id,
 							username: "disableduser",
@@ -623,6 +667,42 @@ func TestUserLogin(t *testing.T) {
 						expected: &expected{
 							success: false,
 							message: "Account disabled",
+						},
+					},
+					{
+						name: "Should fail generically when disabled account receives wrong password",
+						input: &input{
+							uid:      Users[2].Id,
+							username: "disableduser",
+							password: "wrongpassword",
+						},
+						expected: &expected{
+							success: false,
+							message: "Invalid username or password",
+						},
+					},
+					{
+						name: "Should fail when unverified account receives valid password",
+						input: &input{
+							uid:      Users[3].Id,
+							username: "unverifieduser",
+							password: "password123",
+						},
+						expected: &expected{
+							success: false,
+							message: "Email not verified",
+						},
+					},
+					{
+						name: "Should fail generically when unverified account receives wrong password",
+						input: &input{
+							uid:      Users[3].Id,
+							username: "unverifieduser",
+							password: "wrongpassword",
+						},
+						expected: &expected{
+							success: false,
+							message: "Invalid username or password",
 						},
 					},
 				})
@@ -801,6 +881,30 @@ func TestUserUpdateUsername(t *testing.T) {
 						},
 					},
 					{
+						name: "Should fail when new username is only whitespace",
+						input: &input{
+							userID:      Users[0].Id,
+							newUsername: "     ",
+						},
+						expected: &expected{
+							success:           false,
+							message:           "New username is mandatory",
+							expectedCountMock: 0,
+						},
+					},
+					{
+						name: "Should fail when new username exceeds 50 characters",
+						input: &input{
+							userID:      Users[0].Id,
+							newUsername: strings.Repeat("u", 51),
+						},
+						expected: &expected{
+							success:           false,
+							message:           "Username must be at most 50 characters long",
+							expectedCountMock: 0,
+						},
+					},
+					{
 						name: "Should fail when new username is too short (4 characters)",
 						input: &input{
 							userID:      Users[0].Id,
@@ -870,6 +974,122 @@ func TestUserUpdateUsername(t *testing.T) {
 				})
 			})
 
+		})
+	})
+}
+
+func TestUserUpdateProfile(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "User UpdateProfile", func() {
+
+			var Users []DataUser
+
+			type input struct {
+				traceId  string
+				userID   int
+				fullName string
+			}
+			type expected struct {
+				success           bool
+				message           string
+				errorCode         user.ErrorCode
+				fullNameAfter     string
+				expectedCountMock int
+			}
+			type testRow struct {
+				name            string
+				input           *input
+				expected        *expected
+				permissionCheck *permission.CheckPermissionOutput
+			}
+
+			suite.Setup(func(ctx context.Context, app *UserApp) {
+				Users = []DataUser{
+					{
+						Idx:      0,
+						Username: "profuser1",
+						Email:    "prof1@example.com",
+						FullName: "Original Name",
+						Password: "password123",
+					},
+				}
+
+				for i, userData := range Users {
+					insertedUser := app.Helper.InsertUserWithHashedPassword(ctx, t, userData.Username, userData.Email, userData.FullName, userData.Password)
+					Users[i].Id = insertedUser.Id
+				}
+			})
+
+			runtest := func(t *testing.T, app *UserApp, r *testRow) {
+				ctx := context.Background()
+
+				counter := &testsuite.Counter{}
+				app.PermissionSvcMock.CheckPermissionStub = func(ctx context.Context, input *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+					assert.Equal(t, r.input.userID, input.UserID, r.name)
+					assert.Equal(t, user.PermissionUpdateProfile, input.Permission, r.name)
+					counter.Inc()
+					return r.permissionCheck
+				}
+
+				initialUsers := app.Helper.GetAllUsers(ctx, t)
+
+				output := app.Service.UpdateProfile(ctx, &user.UpdateProfileInput{
+					TraceId:  r.input.traceId,
+					Id:       r.input.userID,
+					FullName: r.input.fullName,
+				})
+
+				afterUsers := app.Helper.GetAllUsers(ctx, t)
+
+				assert.Equal(t, r.expected.success, output.Success, r.name)
+				assert.Equal(t, r.expected.message, output.Message, r.name)
+				assert.Equal(t, r.expected.errorCode, output.ErrorCode, r.name)
+				assert.Equal(t, r.expected.expectedCountMock, counter.Total(), r.name+" - permission check call count")
+
+				if !r.expected.success {
+					assert.Equal(t, initialUsers, afterUsers, r.name)
+					return
+				}
+
+				assert.Equal(t, r.expected.fullNameAfter, output.User.FullName, r.name)
+				assert.Equal(t, r.expected.fullNameAfter, afterUsers[r.input.userID].FullName, r.name)
+			}
+
+			suite.Run(t, "UpdateProfile scenarios", func(t *testing.T, ctx context.Context, app *UserApp) {
+				rows := []*testRow{
+					{
+						name:            "Should update and trim full name successfully",
+						input:           &input{traceId: "trace-prof", userID: Users[0].Id, fullName: "  Updated Name  "},
+						expected:        &expected{success: true, message: "Profile updated successfully", fullNameAfter: "Updated Name", expectedCountMock: 1},
+						permissionCheck: createGrantedPermissionCheck(),
+					},
+					{
+						name:     "Should fail when full name is empty",
+						input:    &input{traceId: "trace-prof", userID: Users[0].Id, fullName: "   "},
+						expected: &expected{success: false, message: "FullName is mandatory", errorCode: user.ErrorCodeValidation, expectedCountMock: 0},
+					},
+					{
+						name:     "Should fail when full name exceeds 100 chars",
+						input:    &input{traceId: "trace-prof", userID: Users[0].Id, fullName: strings.Repeat("n", 101)},
+						expected: &expected{success: false, message: "FullName must be at most 100 characters long", errorCode: user.ErrorCodeValidation, expectedCountMock: 0},
+					},
+					{
+						name:            "Should fail with ErrorCodeForbidden when permission denied",
+						input:           &input{traceId: "trace-prof", userID: Users[0].Id, fullName: "Valid Name"},
+						expected:        &expected{success: false, message: "Unauthorized: you do not have permission to update profile", errorCode: user.ErrorCodeForbidden, expectedCountMock: 1},
+						permissionCheck: createDeniedPermissionCheck(),
+					},
+					{
+						name:            "Should fail with ErrorCodeNotFound when user missing",
+						input:           &input{traceId: "trace-prof", userID: 99999, fullName: "Valid Name"},
+						expected:        &expected{success: false, message: "User not found", errorCode: user.ErrorCodeNotFound, expectedCountMock: 1},
+						permissionCheck: createGrantedPermissionCheck(),
+					},
+				}
+				for _, r := range rows {
+					runtest(t, app, r)
+				}
+			})
 		})
 	})
 }
@@ -1098,6 +1318,19 @@ func TestUserUpdatePassword(t *testing.T) {
 						expected: &expected{
 							success:           false,
 							message:           "Password must be at least 12 characters long",
+							expectedCountMock: 0,
+						},
+					},
+					{
+						name: "Should fail when new password exceeds 72 bytes",
+						input: &input{
+							userID:      Users[1].Id,
+							oldPassword: "pass12345678",
+							newPassword: strings.Repeat("p", 73),
+						},
+						expected: &expected{
+							success:           false,
+							message:           "Password must be at most 72 bytes long",
 							expectedCountMock: 0,
 						},
 					},

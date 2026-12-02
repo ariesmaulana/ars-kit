@@ -49,6 +49,9 @@ type StorageTx interface {
 	// UpdateUsername updates a user's username
 	UpdateUsername(ctx context.Context, id int, newUsername string) error
 
+	// UpdateFullName updates a user's full name
+	UpdateFullName(ctx context.Context, id int, fullName string) error
+
 	// UpdatePassword updates a user's password
 	UpdatePassword(ctx context.Context, id int, newPassword string) error
 
@@ -142,6 +145,12 @@ type StorageTx interface {
 
 	// UpdateEmailVerified sets email_verified_at for the user.
 	UpdateEmailVerified(ctx context.Context, userID int, at time.Time) error
+
+	// PruneRefreshTokens deletes refresh tokens that expired or were revoked before cutoff.
+	PruneRefreshTokens(ctx context.Context, before time.Time) (int64, error)
+
+	// PruneEmailTokens deletes email tokens that expired or were used before cutoff.
+	PruneEmailTokens(ctx context.Context, before time.Time) (int64, error)
 
 	// Commit commits the transaction
 	Commit() error

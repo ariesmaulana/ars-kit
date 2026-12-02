@@ -371,3 +371,180 @@ func TestExecutorClaimFencing(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutorRedactPayloadAndOnFail(t *testing.T) {
+	ctx := context.Background()
+
+	type secretPayload struct {
+		Secret string `json:"secret"`
+		Step   int    `json:"step"`
+	}
+
+	rows := []struct {
+		name           string
+		maxRetries     int
+		retryCount     int
+		fenceMidStep   bool
+		steps          func(onFailCalled *int) *workflow.Definition
+		startStep      string
+		initialPayload string
+		wantStatus     workflow.Status
+		wantPayload    string
+		wantOnFail     int
+	}{
+		{
+			name:       "does not redact payload on intermediate AdvanceStep",
+			maxRetries: 1,
+			steps: func(onFailCalled *int) *workflow.Definition {
+				return &workflow.Definition{
+					Name:       "secret_flow",
+					MaxRetries: 1,
+					NewPayload: func() any { return &secretPayload{} },
+					RedactPayload: func(p any) {
+						p.(*secretPayload).Secret = "[redacted]"
+					},
+					OnFail: func(context.Context, *workflow.Run) { *onFailCalled++ },
+					Steps: []workflow.Step{
+						workflow.StepFunc("First", func(_ context.Context, r *workflow.Run) error {
+							r.Payload.(*secretPayload).Step = 1
+							return nil
+						}),
+						workflow.StepFunc("Second", func(_ context.Context, r *workflow.Run) error {
+							return nil
+						}),
+					},
+				}
+			},
+			startStep:      "First",
+			initialPayload: `{"secret":"top-secret","step":0}`,
+			wantStatus:     workflow.StatusWaiting,
+			wantPayload:    `{"secret":"top-secret","step":1}`,
+			wantOnFail:     0,
+		},
+		{
+			name:       "redacts payload on final step Complete",
+			maxRetries: 1,
+			steps: func(onFailCalled *int) *workflow.Definition {
+				return &workflow.Definition{
+					Name:       "secret_flow",
+					MaxRetries: 1,
+					NewPayload: func() any { return &secretPayload{} },
+					RedactPayload: func(p any) {
+						p.(*secretPayload).Secret = "[redacted]"
+					},
+					OnFail: func(context.Context, *workflow.Run) { *onFailCalled++ },
+					Steps: []workflow.Step{
+						workflow.StepFunc("Only", func(_ context.Context, r *workflow.Run) error {
+							r.Payload.(*secretPayload).Step = 2
+							return nil
+						}),
+					},
+				}
+			},
+			startStep:      "Only",
+			initialPayload: `{"secret":"top-secret","step":0}`,
+			wantStatus:     workflow.StatusDone,
+			wantPayload:    `{"secret":"[redacted]","step":2}`,
+			wantOnFail:     0,
+		},
+		{
+			name:       "does not redact or invoke OnFail on retry",
+			maxRetries: 2,
+			retryCount: 0,
+			steps: func(onFailCalled *int) *workflow.Definition {
+				return &workflow.Definition{
+					Name:       "secret_flow",
+					MaxRetries: 2,
+					NewPayload: func() any { return &secretPayload{} },
+					RedactPayload: func(p any) {
+						p.(*secretPayload).Secret = "[redacted]"
+					},
+					OnFail: func(context.Context, *workflow.Run) { *onFailCalled++ },
+					Steps: []workflow.Step{
+						workflow.StepFunc("Only", func(_ context.Context, r *workflow.Run) error {
+							r.Payload.(*secretPayload).Step = 99
+							return errors.New("transient")
+						}),
+					},
+				}
+			},
+			startStep:      "Only",
+			initialPayload: `{"secret":"top-secret","step":0}`,
+			wantStatus:     workflow.StatusWaiting,
+			wantPayload:    `{"secret":"top-secret","step":0}`,
+			wantOnFail:     0,
+		},
+		{
+			name:       "redacts last persisted payload and invokes OnFail on terminal Fail",
+			maxRetries: 1,
+			retryCount: 1,
+			steps: func(onFailCalled *int) *workflow.Definition {
+				return &workflow.Definition{
+					Name:       "secret_flow",
+					MaxRetries: 1,
+					NewPayload: func() any { return &secretPayload{} },
+					RedactPayload: func(p any) {
+						p.(*secretPayload).Secret = "[redacted]"
+					},
+					OnFail: func(context.Context, *workflow.Run) { *onFailCalled++ },
+					Steps: []workflow.Step{
+						workflow.StepFunc("Only", func(_ context.Context, r *workflow.Run) error {
+							r.Payload.(*secretPayload).Step = 99
+							return errors.New("permanent")
+						}),
+					},
+				}
+			},
+			startStep:      "Only",
+			initialPayload: `{"secret":"top-secret","step":5}`,
+			wantStatus:     workflow.StatusFailed,
+			wantPayload:    `{"secret":"[redacted]","step":5}`,
+			wantOnFail:     1,
+		},
+		{
+			name:         "does not redact or invoke OnFail when claim was lost mid-step",
+			maxRetries:   0,
+			fenceMidStep: true,
+			steps: func(onFailCalled *int) *workflow.Definition {
+				return &workflow.Definition{
+					Name:       "secret_flow",
+					MaxRetries: 0,
+					NewPayload: func() any { return &secretPayload{} },
+					RedactPayload: func(p any) {
+						p.(*secretPayload).Secret = "[redacted]"
+					},
+					OnFail: func(context.Context, *workflow.Run) { *onFailCalled++ },
+					Steps: []workflow.Step{
+						workflow.StepFunc("Only", func(_ context.Context, _ *workflow.Run) error {
+							return errors.New("boom")
+						}),
+					},
+				}
+			},
+			startStep:      "Only",
+			initialPayload: `{"secret":"top-secret","step":5}`,
+			wantStatus:     workflow.StatusProcessing,
+			wantPayload:    `{"secret":"top-secret","step":5}`,
+			wantOnFail:     0,
+		},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			fs := newFakeStore()
+			fs.fenceAfterRenew = row.fenceMidStep
+			onFailCalled := 0
+			def := row.steps(&onFailCalled)
+			engine := newExecEngine(fs, workflow.Config{RetryBackoff: time.Second}, def)
+
+			seeded := seed(t, fs, def.Name, row.startStep, row.initialPayload, row.retryCount)
+			entity := *seeded
+			require.NoError(t, workflow.NewExecutor(engine, fs).Execute(ctx, &entity))
+
+			stored := fs.entities[entity.ID]
+			assert.Equal(t, row.wantStatus, stored.Status)
+			assert.JSONEq(t, row.wantPayload, string(stored.Payload))
+			assert.Equal(t, row.wantOnFail, onFailCalled)
+		})
+	}
+}

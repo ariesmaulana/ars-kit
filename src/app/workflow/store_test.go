@@ -353,3 +353,73 @@ func TestStoreRetryBackoff(t *testing.T) {
 		})
 	})
 }
+
+func TestStoreScrubPayload(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "Store ScrubPayload", func() {
+			suite.Run(t, "updates payload on failed rows and leaves waiting or processing rows untouched", func(t *testing.T, ctx context.Context, app *WorkflowApp) {
+				waitingJob, err := app.Store.Insert(ctx, "demo", "trace-wait", json.RawMessage(`{"secret":"keep"}`), "First")
+				require.NoError(t, err)
+
+				failedJob, err := app.Store.Insert(ctx, "demo", "trace-fail", json.RawMessage(`{"secret":"drop"}`), "First")
+				require.NoError(t, err)
+
+				batch, err := app.Store.AcquireBatch(ctx, 5*time.Minute, 10)
+				require.NoError(t, err)
+				var failedClaim *workflow.Entity
+				for _, e := range batch {
+					if e.ID == failedJob.ID {
+						failedClaim = e
+					}
+				}
+				require.NotNil(t, failedClaim)
+
+				applied, err := app.Store.Fail(ctx, failedClaim.ID, failedClaim.LockVersion, "boom")
+				require.NoError(t, err)
+				require.True(t, applied)
+
+				// Attempt scrub on both rows: only the failed row should change.
+				require.NoError(t, app.Store.ScrubPayload(ctx, waitingJob.ID, json.RawMessage(`{"secret":"[redacted]"}`)))
+				require.NoError(t, app.Store.ScrubPayload(ctx, failedJob.ID, json.RawMessage(`{"secret":"[redacted]"}`)))
+
+				assert.JSONEq(t, `{"secret":"keep"}`, string(app.getJob(ctx, t, waitingJob.ID).Payload))
+				assert.JSONEq(t, `{"secret":"[redacted]"}`, string(app.getJob(ctx, t, failedJob.ID).Payload))
+			})
+		})
+	})
+}
+
+func TestStorePruneTerminalJobs(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "Store PruneTerminalJobs", func() {
+			suite.Run(t, "deletes only done/failed jobs updated before cutoff", func(t *testing.T, ctx context.Context, app *WorkflowApp) {
+				oldDone, err := app.Store.Insert(ctx, "demo", "trace-old-done", json.RawMessage(`{}`), "First")
+				require.NoError(t, err)
+				oldFail, err := app.Store.Insert(ctx, "demo", "trace-old-fail", json.RawMessage(`{}`), "First")
+				require.NoError(t, err)
+				recentDone, err := app.Store.Insert(ctx, "demo", "trace-rec-done", json.RawMessage(`{}`), "First")
+				require.NoError(t, err)
+				oldWait, err := app.Store.Insert(ctx, "demo", "trace-old-wait", json.RawMessage(`{}`), "First")
+				require.NoError(t, err)
+
+				now := time.Now().UTC()
+				cutoff := now.Add(-14 * 24 * time.Hour)
+				oldUpdated := cutoff.Add(-24 * time.Hour)
+
+				_, err = app.Pool.Exec(ctx, `UPDATE workflow_job SET status = 'done', updated_at = $2 WHERE id = $1`, oldDone.ID, oldUpdated)
+				require.NoError(t, err)
+				_, err = app.Pool.Exec(ctx, `UPDATE workflow_job SET status = 'failed', updated_at = $2 WHERE id = $1`, oldFail.ID, oldUpdated)
+				require.NoError(t, err)
+				_, err = app.Pool.Exec(ctx, `UPDATE workflow_job SET status = 'done', updated_at = $2 WHERE id = $1`, recentDone.ID, cutoff.Add(time.Hour))
+				require.NoError(t, err)
+				_, err = app.Pool.Exec(ctx, `UPDATE workflow_job SET updated_at = $2 WHERE id = $1`, oldWait.ID, oldUpdated)
+				require.NoError(t, err)
+
+				deleted, err := app.Store.PruneTerminalJobs(ctx, cutoff)
+				require.NoError(t, err)
+				assert.Equal(t, int64(2), deleted)
+				assert.Equal(t, 2, app.countJobs(ctx, t))
+			})
+		})
+	})
+}

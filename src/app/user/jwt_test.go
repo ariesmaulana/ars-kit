@@ -629,3 +629,59 @@ func TestJWTService_ExtractRefreshToken(t *testing.T) {
 		assert.Empty(t, token)
 	})
 }
+
+func TestJWTService_AccessExpiration(t *testing.T) {
+	rows := []struct {
+		name           string
+		cfg            JWTConfig
+		wantDuration   time.Duration
+		wantCookieAge  int
+		wantRefreshAge time.Duration
+	}{
+		{
+			name:           "defaults to 24h access and 7d refresh",
+			cfg:            JWTConfig{SecretKey: "s"},
+			wantDuration:   24 * time.Hour,
+			wantCookieAge:  24 * 3600,
+			wantRefreshAge: 7 * 24 * time.Hour,
+		},
+		{
+			name:           "uses ExpirationHours when ExpirationMinutes is zero",
+			cfg:            JWTConfig{SecretKey: "s", ExpirationHours: 2, RefreshExpirationHours: 48},
+			wantDuration:   2 * time.Hour,
+			wantCookieAge:  2 * 3600,
+			wantRefreshAge: 48 * time.Hour,
+		},
+		{
+			name:           "ExpirationMinutes takes precedence over ExpirationHours",
+			cfg:            JWTConfig{SecretKey: "s", ExpirationMinutes: 15, ExpirationHours: 24},
+			wantDuration:   15 * time.Minute,
+			wantCookieAge:  15 * 60,
+			wantRefreshAge: 7 * 24 * time.Hour,
+		},
+	}
+
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			svc := NewJWTService(r.cfg)
+			assert.Equal(t, r.wantDuration, svc.AccessExpiration())
+			assert.Equal(t, r.wantRefreshAge, svc.RefreshExpiration())
+
+			tok, err := svc.GenerateToken(1, "alice", 0)
+			require.NoError(t, err)
+			claims, err := svc.ValidateToken(tok)
+			require.NoError(t, err)
+			assert.Equal(t, r.wantDuration, claims.ExpiresAt.Time.Sub(claims.IssuedAt.Time))
+
+			e := echo.New()
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			rec := httptest.NewRecorder()
+			c := e.NewContext(req, rec)
+			svc.SetTokenCookie(c, tok)
+
+			cookies := rec.Result().Cookies()
+			require.Len(t, cookies, 1)
+			assert.Equal(t, r.wantCookieAge, cookies[0].MaxAge)
+		})
+	}
+}

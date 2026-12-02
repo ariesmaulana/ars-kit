@@ -1,4 +1,4 @@
-.PHONY: help build build-linux clean test test-verbose run worker install-deps generate swagger lint migrate-up migrate-down migrate-status migrate-create model core verify
+.PHONY: help build build-linux clean test test-verbose run worker prune install-deps generate swagger lint migrate-up migrate-down migrate-status migrate-create model core verify
 
 # Variables
 APP_NAME=ars-kit
@@ -67,6 +67,9 @@ run: ## Run the HTTP server (worker runs separately: make worker)
 
 worker: ## Run the workflow engine workers
 	$(GOCMD) run $(MAIN_PATH) worker
+
+prune: ## Prune expired tokens and old terminal workflow jobs
+	$(GOCMD) run $(MAIN_PATH) prune
 
 clean: ## Clean build artifacts
 	$(GOCLEAN)

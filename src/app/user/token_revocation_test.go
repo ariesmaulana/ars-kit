@@ -13,9 +13,9 @@ import (
 // A5: token revocation + refresh rotation, exercised end to end through the
 // real service against the isolated test schema.
 
-// registerUser creates a user through the real service and returns the account
-// plus the issued access/refresh pair.
-func registerUser(t *testing.T, app *UserApp, username, email, password string) (user.User, string, string) {
+// registerUser creates a user through the real service. Registration does not
+// issue tokens until email verification is completed.
+func registerUser(t *testing.T, app *UserApp, username, email, password string) user.User {
 	t.Helper()
 	out := app.Service.Register(context.Background(), &user.RegisterInput{
 		TraceId:  "trace-register",
@@ -25,9 +25,9 @@ func registerUser(t *testing.T, app *UserApp, username, email, password string) 
 		Password: password,
 	})
 	require.True(t, out.Success, out.Message)
-	require.NotEmpty(t, out.AccessToken, "register must issue an access token")
-	require.NotEmpty(t, out.RefreshToken, "register must issue a refresh token")
-	return out.User, out.AccessToken, out.RefreshToken
+	assert.Empty(t, out.AccessToken, "register must not issue an access token before email verification")
+	assert.Empty(t, out.RefreshToken, "register must not issue a refresh token before email verification")
+	return out.User
 }
 
 // loginUser authenticates through the real service and returns the account
@@ -63,13 +63,16 @@ func logoutToken(t *testing.T, app *UserApp, token string) *user.LogoutOutput {
 	})
 }
 
-func TestTokenRevocation_RegisterPersistsRefreshToken(t *testing.T) {
+func TestTokenRevocation_RegisterDoesNotIssueTokens(t *testing.T) {
 	RunTest(t, func(t *testing.T, suite *TestSuite) {
-		suite.Describe(t, "Register persists refresh token", func() {
-			suite.Run(t, "register issues a persisted refresh token", func(t *testing.T, ctx context.Context, app *UserApp) {
-				userData, _, _ := registerUser(t, app, "freshreg", "freshreg@example.com", "password12345")
-				assert.Equal(t, 1, app.Helper.CountRefreshTokens(ctx, t, userData.Id))
-				assert.Equal(t, 1, app.Helper.CountActiveRefreshTokens(ctx, t, userData.Id))
+		suite.Describe(t, "Register does not issue tokens", func() {
+			suite.Run(t, "register does not persist a refresh token before email verification", func(t *testing.T, ctx context.Context, app *UserApp) {
+				app.PermissionSvcMock.AssignRoleStub = func(_ context.Context, _ *permission.AssignRoleInput) *permission.AssignRoleOutput {
+					return createSuccessfulAssign()
+				}
+				userData := registerUser(t, app, "freshreg", "freshreg@example.com", "password12345")
+				assert.Equal(t, 0, app.Helper.CountRefreshTokens(ctx, t, userData.Id))
+				assert.Equal(t, 0, app.Helper.CountActiveRefreshTokens(ctx, t, userData.Id))
 			})
 		})
 	})
@@ -106,21 +109,47 @@ func TestTokenRevocation_RefreshRotation(t *testing.T) {
 				assert.NotEqual(t, refresh1, out1.RefreshToken, "rotation must mint a new refresh token")
 				assert.Equal(t, 1, app.Helper.CountActiveRefreshTokens(ctx, t, userData.Id))
 
-				// The old token is revoked and can never be used again.
-				replay := refreshToken(t, app, refresh1)
-				assert.False(t, replay.Success)
-				assert.Equal(t, user.ErrorCodeUnauthorized, replay.ErrorCode)
-				assert.Equal(t, "Invalid or expired refresh token", replay.Message)
-
-				// The rotated token is still good and rotates again.
+				// Sequential rotation with the valid rotated token works.
 				out2 := refreshToken(t, app, out1.RefreshToken)
 				require.True(t, out2.Success, out2.Message)
 				assert.NotEqual(t, out1.RefreshToken, out2.RefreshToken)
 				assert.Equal(t, 1, app.Helper.CountActiveRefreshTokens(ctx, t, userData.Id))
 				assert.Equal(t, 3, app.Helper.CountRefreshTokens(ctx, t, userData.Id))
 
-				// Replay of the first rotated token is rejected too.
+				// Replay of the first rotated token is rejected.
 				assert.False(t, refreshToken(t, app, out1.RefreshToken).Success)
+			})
+		})
+	})
+}
+
+func TestTokenRevocation_RefreshReuseRevokesAllSessions(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "Refresh reuse detection", func() {
+			suite.Setup(func(ctx context.Context, app *UserApp) {
+				app.Helper.InsertUserWithHashedPassword(ctx, t, "reuseuser", "reuse@example.com", "Reuse User", "password123")
+			})
+			suite.Run(t, "replaying a revoked refresh token revokes all active tokens and bumps token_version", func(t *testing.T, ctx context.Context, app *UserApp) {
+				userData, _, refresh1 := loginUser(t, app, "reuseuser", "password123")
+
+				out1 := refreshToken(t, app, refresh1)
+				require.True(t, out1.Success, out1.Message)
+				assert.Equal(t, 1, app.Helper.CountActiveRefreshTokens(ctx, t, userData.Id))
+				assert.Equal(t, 0, app.Helper.GetUserTokenVersion(ctx, t, userData.Id))
+
+				// Replaying the already-rotated token triggers reuse detection.
+				replay := refreshToken(t, app, refresh1)
+				assert.False(t, replay.Success)
+				assert.Equal(t, user.ErrorCodeUnauthorized, replay.ErrorCode)
+				assert.Equal(t, "Invalid or expired refresh token", replay.Message)
+
+				assert.Equal(t, 0, app.Helper.CountActiveRefreshTokens(ctx, t, userData.Id))
+				assert.Equal(t, 1, app.Helper.GetUserTokenVersion(ctx, t, userData.Id))
+
+				// The previously valid rotated token is now also revoked.
+				postReplay := refreshToken(t, app, out1.RefreshToken)
+				assert.False(t, postReplay.Success)
+				assert.Equal(t, user.ErrorCodeUnauthorized, postReplay.ErrorCode)
 			})
 		})
 	})

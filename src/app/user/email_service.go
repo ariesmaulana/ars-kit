@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -111,6 +112,8 @@ func fmtDuration(d time.Duration) string {
 func (s *service) ForgotPassword(ctx context.Context, input *ForgotPasswordInput) *ForgotPasswordOutput {
 	resp := &ForgotPasswordOutput{TraceId: input.TraceId}
 
+	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
+
 	if input.Email == "" {
 		log.Warn().Msg("Email empty")
 		resp.Message = "Email is mandatory"
@@ -134,11 +137,11 @@ func (s *service) ForgotPassword(ctx context.Context, input *ForgotPasswordInput
 	defer db.Rollback()
 
 	u, err := db.GetUserByEmail(ctx, input.Email)
-	if err != nil {
+	if err != nil || u.Status != UserStatusActive {
 		log.Info().
 			Str("traceId", input.TraceId).
 			Str("email", input.Email).
-			Msg("forgot password: email not found")
+			Msg("forgot password: email not found or account inactive")
 		if err := db.Commit(); err != nil {
 			log.Err(err).Str("traceId", input.TraceId).Msg("failed to commit")
 			resp.Message = "Failed to process request"
@@ -211,6 +214,11 @@ func (s *service) ResetPassword(ctx context.Context, input *ResetPasswordInput) 
 		resp.ErrorCode = ErrorCodeValidation
 		return resp
 	}
+	if len(input.NewPassword) > maxPasswordBytes {
+		resp.Message = passwordTooLongErrorMsg
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
 
 	db, err := s.storage.BeginTx(ctx)
 	if err != nil {
@@ -225,6 +233,24 @@ func (s *service) ResetPassword(ctx context.Context, input *ResetPasswordInput) 
 	if tokenResult.Message != "" {
 		resp.Message = tokenResult.Message
 		resp.ErrorCode = tokenResult.ErrorCode
+		return resp
+	}
+
+	lockedUser, errType, err := db.LockUserById(ctx, tokenResult.User.Id)
+	if err != nil {
+		if errType == ErrTypeNotFound {
+			resp.Message = "Invalid or expired token"
+			resp.ErrorCode = ErrorCodeValidation
+			return resp
+		}
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to lock user")
+		resp.Message = "Failed to reset password"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	if lockedUser.Status != UserStatusActive {
+		resp.Message = "Account disabled"
+		resp.ErrorCode = ErrorCodeUnauthorized
 		return resp
 	}
 
@@ -277,6 +303,8 @@ func (s *service) ResetPassword(ctx context.Context, input *ResetPasswordInput) 
 func (s *service) SendVerificationEmail(ctx context.Context, input *SendVerificationEmailInput) *SendVerificationEmailOutput {
 	resp := &SendVerificationEmailOutput{TraceId: input.TraceId}
 
+	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
+
 	if input.Email == "" {
 		resp.Message = "Email is mandatory"
 		resp.ErrorCode = ErrorCodeValidation
@@ -298,11 +326,11 @@ func (s *service) SendVerificationEmail(ctx context.Context, input *SendVerifica
 	defer db.Rollback()
 
 	u, err := db.GetUserByEmail(ctx, input.Email)
-	if err != nil {
+	if err != nil || u.Status != UserStatusActive || u.EmailVerifiedAt != nil {
 		log.Info().
 			Str("traceId", input.TraceId).
 			Str("email", input.Email).
-			Msg("send verification: email not found")
+			Msg("send verification: email not found, inactive, or already verified")
 		if err := db.Commit(); err != nil {
 			log.Err(err).Str("traceId", input.TraceId).Msg("failed to commit")
 			resp.Message = "Failed to process request"
@@ -311,17 +339,6 @@ func (s *service) SendVerificationEmail(ctx context.Context, input *SendVerifica
 		}
 		resp.Success = true
 		resp.Message = genericEmailSuccess
-		return resp
-	}
-	if u.EmailVerifiedAt != nil {
-		if err := db.Commit(); err != nil {
-			log.Err(err).Str("traceId", input.TraceId).Msg("failed to commit")
-			resp.Message = "Failed to process request"
-			resp.ErrorCode = ErrorCodeInternal
-			return resp
-		}
-		resp.Success = true
-		resp.Message = "Email already verified"
 		return resp
 	}
 
@@ -387,6 +404,24 @@ func (s *service) VerifyEmail(ctx context.Context, input *VerifyEmailInput) *Ver
 	if tokenResult.Message != "" {
 		resp.Message = tokenResult.Message
 		resp.ErrorCode = tokenResult.ErrorCode
+		return resp
+	}
+
+	lockedUser, errType, err := db.LockUserById(ctx, tokenResult.Token.UserId)
+	if err != nil {
+		if errType == ErrTypeNotFound {
+			resp.Message = "Invalid or expired token"
+			resp.ErrorCode = ErrorCodeValidation
+			return resp
+		}
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to lock user")
+		resp.Message = "Failed to verify email"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	if lockedUser.Status != UserStatusActive {
+		resp.Message = "Account disabled"
+		resp.ErrorCode = ErrorCodeUnauthorized
 		return resp
 	}
 

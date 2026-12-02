@@ -63,6 +63,8 @@ func AvatarUploadWorkflow(uploader AvatarUploader, keyUpdater AvatarKeyUpdater) 
 			StepFunc("UploadFile", w.UploadFile),
 			StepFunc("Cleanup", w.Cleanup),
 		},
+
+		OnFail: w.cleanupStaged,
 	}
 }
 
@@ -195,10 +197,32 @@ func (w *avatarUploadWorkflow) Cleanup(ctx context.Context, run *Run) error {
 		}
 	}
 
-	if err := os.Remove(payload.StagedPath); err != nil && !os.IsNotExist(err) {
+	if err := w.removeStagedFile(run.TraceID, payload.StagedPath); err != nil {
+		return err
+	}
+
+	log.Info().
+		Str("trace_id", run.TraceID).
+		Str("key", payload.Key).
+		Msg("workflow avatar_upload: cleaned up")
+	return nil
+}
+
+// cleanupStaged runs when the avatar_upload workflow permanently fails so a
+// rejected or broken upload never leaves staged files behind on disk.
+func (w *avatarUploadWorkflow) cleanupStaged(_ context.Context, run *Run) {
+	payload, ok := run.Payload.(*AvatarUploadPayload)
+	if !ok || payload.StagedPath == "" {
+		return
+	}
+	_ = w.removeStagedFile(run.TraceID, payload.StagedPath)
+}
+
+func (w *avatarUploadWorkflow) removeStagedFile(traceID, stagedPath string) error {
+	if err := os.Remove(stagedPath); err != nil && !os.IsNotExist(err) {
 		log.Err(err).
-			Str("trace_id", run.TraceID).
-			Str("staged_path", payload.StagedPath).
+			Str("trace_id", traceID).
+			Str("staged_path", stagedPath).
 			Msg("workflow avatar_upload: staged file delete failed")
 		return err
 	}
@@ -207,17 +231,12 @@ func (w *avatarUploadWorkflow) Cleanup(ctx context.Context, run *Run) error {
 	// leaves one empty directory per upload forever, so drop the parent too.
 	// A non-empty directory means another job still uses it; that is not an
 	// error and must not fail the step.
-	if err := os.Remove(filepath.Dir(payload.StagedPath)); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(filepath.Dir(stagedPath)); err != nil && !os.IsNotExist(err) {
 		log.Debug().
 			Err(err).
-			Str("trace_id", run.TraceID).
-			Str("staged_path", payload.StagedPath).
+			Str("trace_id", traceID).
+			Str("staged_path", stagedPath).
 			Msg("workflow avatar_upload: staging directory not removed")
 	}
-
-	log.Info().
-		Str("trace_id", run.TraceID).
-		Str("key", payload.Key).
-		Msg("workflow avatar_upload: cleaned up")
 	return nil
 }

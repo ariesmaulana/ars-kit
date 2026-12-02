@@ -18,6 +18,7 @@ import (
 // satisfied by the notification/email.EmailSender implementation.
 type EmailService interface {
 	SendText(ctx context.Context, msg email.EmailMessage) error
+	SendHTML(ctx context.Context, msg email.EmailMessage) error
 }
 
 // ============================================================================
@@ -36,6 +37,17 @@ func SendEmailWorkflow(sender EmailService) *Definition {
 
 		NewPayload: func() any {
 			return &SendEmailPayload{}
+		},
+
+		RedactPayload: func(p any) {
+			if payload, ok := p.(*SendEmailPayload); ok {
+				if payload.Text != "" {
+					payload.Text = "[redacted]"
+				}
+				if payload.HTML != "" {
+					payload.HTML = "[redacted]"
+				}
+			}
 		},
 
 		Steps: []Step{
@@ -116,13 +128,19 @@ func (w *sendEmailWorkflow) SendEmail(ctx context.Context, run *Run) error {
 		HTML:    payload.HTML,
 	}
 
-	if err := w.sender.SendText(ctx, msg); err != nil {
-		log.Err(err).
+	var sendErr error
+	if msg.HTML != "" {
+		sendErr = w.sender.SendHTML(ctx, msg)
+	} else {
+		sendErr = w.sender.SendText(ctx, msg)
+	}
+	if sendErr != nil {
+		log.Err(sendErr).
 			Str("trace_id", run.TraceID).
 			Strs("to", msg.To).
 			Str("subject", msg.Subject).
 			Msg("workflow send_email: send failed")
-		return fmt.Errorf("send email: %w", err)
+		return fmt.Errorf("send email: %w", sendErr)
 	}
 
 	log.Info().

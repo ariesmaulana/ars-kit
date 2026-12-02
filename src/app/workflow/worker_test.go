@@ -49,6 +49,12 @@ func (c *countingStore) UpdateRetry(ctx context.Context, id int64, lockVersion i
 func (c *countingStore) Fail(ctx context.Context, id int64, lockVersion int, lastErr string) (bool, error) {
 	return true, nil
 }
+func (c *countingStore) ScrubPayload(ctx context.Context, id int64, payload json.RawMessage) error {
+	return nil
+}
+func (c *countingStore) PruneTerminalJobs(ctx context.Context, before time.Time) (int64, error) {
+	return 0, nil
+}
 
 func (c *countingStore) count() int {
 	c.mu.Lock()

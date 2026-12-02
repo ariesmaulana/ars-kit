@@ -50,6 +50,14 @@ type Definition struct {
 	// workflow. The Executor calls it once per execution to know what concrete
 	// type to unmarshal the persisted JSONB payload into.
 	NewPayload func() any
+
+	// RedactPayload scrubs sensitive fields from the payload in-place before
+	// persisting a terminal (done or failed) job row. Nil means no redaction.
+	RedactPayload func(payload any)
+
+	// OnFail is an optional best-effort cleanup hook invoked once when a job
+	// transitions to terminal failed (only when Store.Fail reports applied=true).
+	OnFail func(ctx context.Context, run *Run)
 }
 
 // validate panics on definitions that cannot run safely. It runs at startup

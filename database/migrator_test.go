@@ -8,30 +8,35 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/ariesmaulana/ars-kit/config"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// migrationTestDB opens a scratch connection for migration tests. It skips the
-// test when no database is reachable so the suite still works on machines
-// without Postgres (same convention as postgres_test.go).
-func migrationTestDB(t *testing.T) *sql.DB {
-	t.Helper()
+func migrationTestConfig() *config.Config {
 	env := func(key, fallback string) string {
 		if v := os.Getenv(key); v != "" {
 			return v
 		}
 		return fallback
 	}
-	dsn := fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?sslmode=disable",
-		env("DB_USER", "postgres"),
-		env("DB_PASS", "postgres"),
-		env("DB_HOST", "localhost"),
-		env("DB_PORT", "5432"),
-		env("DB_NAME", "go_test_your_app"),
-	)
+	return &config.Config{
+		DBHost:    env("DB_HOST", "localhost"),
+		DBPort:    env("DB_PORT", "5432"),
+		DBUser:    env("DB_USER", "postgres"),
+		DBPass:    env("DB_PASS", "postgres"),
+		DBName:    env("DB_NAME", "go_test_your_app"),
+		DBSSLMode: env("DB_SSLMODE", "disable"),
+	}
+}
+
+// migrationTestDB opens a scratch connection for migration tests. It skips the
+// test when no database is reachable so the suite still works on machines
+// without Postgres (same convention as postgres_test.go).
+func migrationTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	dsn := DSNWithSchema(migrationTestConfig(), "")
 	db, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	if err := db.Ping(); err != nil {
@@ -106,4 +111,52 @@ func TestDomainsTrackVersionsIndependently(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(20240101), version, "domain %s should record its own version", d.Name)
 	}
+}
+
+func TestAllDomainMigrationsUpAndDown(t *testing.T) {
+	adminDB := migrationTestDB(t)
+	defer adminDB.Close()
+
+	ctx := context.Background()
+	const schema = "migtest_up_down"
+
+	_, err := adminDB.ExecContext(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
+	require.NoError(t, err)
+	_, err = adminDB.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA %s", schema))
+	require.NoError(t, err)
+	defer adminDB.ExecContext(ctx, fmt.Sprintf("DROP SCHEMA %s CASCADE", schema))
+
+	schemaDB, err := sql.Open("pgx", DSNWithSchema(migrationTestConfig(), schema))
+	require.NoError(t, err)
+	defer schemaDB.Close()
+
+	// 1. Apply all domain migrations up.
+	require.NoError(t, Run(schemaDB, schema, All))
+
+	// 2. Roll back all migrations in reverse domain dependency order.
+	for i := len(All) - 1; i >= 0; i-- {
+		provider, err := NewProvider(schemaDB, All[i])
+		require.NoError(t, err)
+		_, err = provider.DownTo(ctx, 0)
+		require.NoError(t, err, "domain %s DownTo(0) failed", All[i].Name)
+	}
+
+	// Verify all domain tables were dropped cleanly.
+	domainTables := []string{
+		"users", "refresh_tokens", "password_history", "email_tokens",
+		"roles", "user_roles", "role_permissions", "permissions", "permission_audit", "user_permissions",
+		"workflow_job",
+	}
+	for _, table := range domainTables {
+		var count int
+		err := adminDB.QueryRowContext(ctx,
+			"SELECT count(*) FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2",
+			schema, table,
+		).Scan(&count)
+		require.NoError(t, err)
+		assert.Equal(t, 0, count, "table %s should be dropped after full rollback", table)
+	}
+
+	// 3. Re-apply all migrations to confirm clean idempotency after full rollback.
+	require.NoError(t, Run(schemaDB, schema, All))
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/ariesmaulana/ars-kit/database"
 	permissionfakes "github.com/ariesmaulana/ars-kit/src/app/permission/fakes"
+	"github.com/ariesmaulana/ars-kit/src/app/upload/uploadfakes"
 	"github.com/ariesmaulana/ars-kit/src/app/user"
 	"github.com/ariesmaulana/ars-kit/src/clock"
 	testsuite "github.com/ariesmaulana/ars-kit/testing"
@@ -18,6 +19,7 @@ type UserApp struct {
 	Storage           user.Storage
 	Service           user.Service
 	PermissionSvcMock *permissionfakes.ServiceFake
+	UploadMock        *uploadfakes.UploaderFake
 }
 
 // TestSuite wraps testsuite.Suite for user tests.
@@ -62,11 +64,14 @@ func initUserAppWithThrottle(app *testsuite.AppContext, throttle user.LoginThrot
 	helper := NewTestHelper(app.Pool)
 	storage := user.NewStorage(app.Pool)
 	permissionService := &permissionfakes.ServiceFake{}
+	uploadMock := &uploadfakes.UploaderFake{}
 	jwtService := user.NewJWTService(user.JWTConfig{
 		SecretKey:       "test-secret",
 		ExpirationHours: 24,
 	})
-	service := user.NewService(storage, permissionService, throttle, jwtService, user.EmailConfig{}, "", clockSource...)
+	service := user.NewService(storage, permissionService, throttle, jwtService, user.EmailConfig{}, user.AvatarConfig{
+		Uploader: uploadMock,
+	}, clockSource...)
 
 	return &UserApp{
 		AppContext:        app,
@@ -74,20 +79,32 @@ func initUserAppWithThrottle(app *testsuite.AppContext, throttle user.LoginThrot
 		Storage:           storage,
 		Service:           service,
 		PermissionSvcMock: permissionService,
+		UploadMock:        uploadMock,
 	}
 }
 
 // initUserAppWithStagingDir is initUserApp with a caller-provided avatar
 // staging dir, for tests that exercise the async UploadAvatar spool path.
 func initUserAppWithStagingDir(app *testsuite.AppContext, stagingDir string) *UserApp {
+	return initUserAppWithAvatarCfg(app, user.AvatarConfig{
+		StagingDir: stagingDir,
+	})
+}
+
+// initUserAppWithAvatarCfg is initUserApp with a caller-provided AvatarConfig.
+func initUserAppWithAvatarCfg(app *testsuite.AppContext, avatarCfg user.AvatarConfig) *UserApp {
 	helper := NewTestHelper(app.Pool)
 	storage := user.NewStorage(app.Pool)
 	permissionService := &permissionfakes.ServiceFake{}
+	uploadMock := &uploadfakes.UploaderFake{}
+	if avatarCfg.Uploader == nil {
+		avatarCfg.Uploader = uploadMock
+	}
 	jwtService := user.NewJWTService(user.JWTConfig{
 		SecretKey:       "test-secret",
 		ExpirationHours: 24,
 	})
-	service := user.NewService(storage, permissionService, user.DefaultLoginThrottleConfig(), jwtService, user.EmailConfig{}, stagingDir)
+	service := user.NewService(storage, permissionService, user.DefaultLoginThrottleConfig(), jwtService, user.EmailConfig{}, avatarCfg)
 
 	return &UserApp{
 		AppContext:        app,
@@ -95,6 +112,7 @@ func initUserAppWithStagingDir(app *testsuite.AppContext, stagingDir string) *Us
 		Storage:           storage,
 		Service:           service,
 		PermissionSvcMock: permissionService,
+		UploadMock:        uploadMock,
 	}
 }
 

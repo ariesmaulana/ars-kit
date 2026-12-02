@@ -222,3 +222,27 @@ func (f *fakeStore) Fail(ctx context.Context, id int64, lockVersion int, lastErr
 	f.fails = append(f.fails, failCall{id: id, lastErr: lastErr})
 	return true, nil
 }
+
+func (f *fakeStore) ScrubPayload(ctx context.Context, id int64, payload json.RawMessage) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e := f.entityLocked(id)
+	if e.Status != workflow.StatusFailed {
+		return nil
+	}
+	e.Payload = append(json.RawMessage(nil), payload...)
+	return nil
+}
+
+func (f *fakeStore) PruneTerminalJobs(ctx context.Context, before time.Time) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var deleted int64
+	for id, e := range f.entities {
+		if (e.Status == workflow.StatusDone || e.Status == workflow.StatusFailed) && e.UpdatedAt.Before(before) {
+			delete(f.entities, id)
+			deleted++
+		}
+	}
+	return deleted, nil
+}

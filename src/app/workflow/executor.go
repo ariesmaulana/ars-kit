@@ -44,13 +44,13 @@ func NewExecutor(engine *Engine, store Store) *Executor {
 func (ex *Executor) Execute(ctx context.Context, entity *Entity) error {
 	def, ok := ex.engine.definition(entity.WorkflowName)
 	if !ok {
-		ex.fail(ctx, entity, fmt.Errorf("workflow %q not registered", entity.WorkflowName))
+		ex.fail(ctx, entity, nil, nil, fmt.Errorf("workflow %q not registered", entity.WorkflowName))
 		return nil
 	}
 
 	step := findStep(def, entity.CurrentStep)
 	if step == nil {
-		ex.fail(ctx, entity, fmt.Errorf(
+		ex.fail(ctx, entity, def, nil, fmt.Errorf(
 			"current_step %q not found in workflow %q definition (%d steps: %s)",
 			entity.CurrentStep, def.Name, len(def.Steps), stepNames(def),
 		))
@@ -59,7 +59,7 @@ func (ex *Executor) Execute(ctx context.Context, entity *Entity) error {
 
 	payload := def.NewPayload()
 	if err := json.Unmarshal(entity.Payload, payload); err != nil {
-		ex.fail(ctx, entity, fmt.Errorf("workflow %q: unmarshal payload: %w", def.Name, err))
+		ex.fail(ctx, entity, def, nil, fmt.Errorf("workflow %q: unmarshal payload: %w", def.Name, err))
 		return nil
 	}
 
@@ -115,17 +115,21 @@ func (ex *Executor) Execute(ctx context.Context, entity *Entity) error {
 			Str("step", step.Name()).
 			Err(stepErr).
 			Msg("workflow: step failed")
-		ex.handleStepFailure(ctx, entity, def, stepErr)
-		return nil
-	}
-
-	raw, err := json.Marshal(run.Payload)
-	if err != nil {
-		ex.fail(ctx, entity, fmt.Errorf("workflow %q: marshal payload after step %q: %w", def.Name, step.Name(), err))
+		ex.handleStepFailure(ctx, entity, def, run, stepErr)
 		return nil
 	}
 
 	next := nextStep(def, entity.CurrentStep)
+	if next == nil && def.RedactPayload != nil {
+		def.RedactPayload(run.Payload)
+	}
+
+	raw, err := json.Marshal(run.Payload)
+	if err != nil {
+		ex.fail(ctx, entity, def, run, fmt.Errorf("workflow %q: marshal payload after step %q: %w", def.Name, step.Name(), err))
+		return nil
+	}
+
 	var (
 		applied    bool
 		persistErr error
@@ -155,7 +159,7 @@ func (ex *Executor) Execute(ctx context.Context, entity *Entity) error {
 		// re-run the step after the retry backoff against the last persisted
 		// payload. If even that write fails, the job keeps its claim and stale
 		// reclaim runs it again later.
-		ex.handleStepFailure(ctx, entity, def, fmt.Errorf("persist step outcome: %w", persistErr))
+		ex.handleStepFailure(ctx, entity, def, run, fmt.Errorf("persist step outcome: %w", persistErr))
 		return nil
 	}
 	if !applied {
@@ -205,10 +209,10 @@ func (ex *Executor) runStepWithTimeout(ctx context.Context, step Step, run *Run)
 // between attempts, then fail the job. The payload column is never touched on
 // failure — a failed attempt's in-memory mutations are discarded, and the step
 // re-runs against the last successfully persisted payload.
-func (ex *Executor) handleStepFailure(ctx context.Context, entity *Entity, def *Definition, stepErr error) {
+func (ex *Executor) handleStepFailure(ctx context.Context, entity *Entity, def *Definition, run *Run, stepErr error) {
 	nextRetry := entity.RetryCount + 1
 	if !core.ShouldRetry(nextRetry, def.MaxRetries) {
-		ex.fail(ctx, entity, stepErr)
+		ex.fail(ctx, entity, def, run, stepErr)
 		return
 	}
 
@@ -227,8 +231,9 @@ func (ex *Executor) handleStepFailure(ctx context.Context, entity *Entity, def *
 }
 
 // fail marks the job permanently failed. A lost claim means another worker owns
-// the job now; the failure must not be written.
-func (ex *Executor) fail(ctx context.Context, entity *Entity, err error) {
+// the job now; the failure must not be written. When applied, any configured
+// RedactPayload and OnFail hooks are executed best-effort.
+func (ex *Executor) fail(ctx context.Context, entity *Entity, def *Definition, run *Run, err error) {
 	applied, storeErr := ex.store.Fail(ctx, entity.ID, entity.LockVersion, err.Error())
 	if storeErr != nil {
 		log.Error().Err(storeErr).Int64("job_id", entity.ID).Msg("workflow: failed to record failure")
@@ -236,7 +241,46 @@ func (ex *Executor) fail(ctx context.Context, entity *Entity, err error) {
 	}
 	if !applied {
 		log.Warn().Int64("job_id", entity.ID).Msg("workflow: claim lost before recording failure, result discarded")
+		return
 	}
+
+	if def != nil && def.RedactPayload != nil {
+		ex.scrubPersistedPayload(ctx, entity, def)
+	}
+	if def != nil && def.OnFail != nil && run != nil {
+		ex.runOnFail(ctx, entity, def, run)
+	}
+}
+
+func (ex *Executor) scrubPersistedPayload(ctx context.Context, entity *Entity, def *Definition) {
+	fresh := def.NewPayload()
+	if err := json.Unmarshal(entity.Payload, fresh); err != nil {
+		log.Error().Err(err).Int64("job_id", entity.ID).Str("workflow_name", def.Name).Msg("workflow: failed to unmarshal payload for redaction")
+		return
+	}
+	def.RedactPayload(fresh)
+	raw, err := json.Marshal(fresh)
+	if err != nil {
+		log.Error().Err(err).Int64("job_id", entity.ID).Str("workflow_name", def.Name).Msg("workflow: failed to marshal redacted payload")
+		return
+	}
+	if err := ex.store.ScrubPayload(ctx, entity.ID, raw); err != nil {
+		log.Error().Err(err).Int64("job_id", entity.ID).Str("workflow_name", def.Name).Msg("workflow: failed to scrub failed job payload")
+	}
+}
+
+func (ex *Executor) runOnFail(ctx context.Context, entity *Entity, def *Definition, run *Run) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error().
+				Int64("job_id", entity.ID).
+				Str("workflow_name", def.Name).
+				Interface("panic", r).
+				Bytes("stack", debug.Stack()).
+				Msg("workflow: OnFail hook panicked")
+		}
+	}()
+	def.OnFail(ctx, run)
 }
 
 // retryBackoff returns RetryBackoff doubled once per attempt, capped at

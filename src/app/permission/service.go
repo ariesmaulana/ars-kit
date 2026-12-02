@@ -272,6 +272,64 @@ func (s *service) UnassignRole(ctx context.Context, input *UnassignRoleInput) *U
 	return resp
 }
 
+// RemoveAllUserRoles removes all roles held by a target user (e.g. during
+// GDPR erasure). Every removed role is recorded in the audit log inside the
+// same transaction.
+func (s *service) RemoveAllUserRoles(ctx context.Context, input *RemoveAllUserRolesInput) *RemoveAllUserRolesOutput {
+	resp := &RemoveAllUserRolesOutput{TraceId: input.TraceId}
+
+	if input.TraceId == "" {
+		log.Warn().Msg("TraceId empty")
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.UserID == 0 {
+		log.Warn().Msg("User ID empty")
+		resp.Message = "User ID is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	db, err := s.storage.BeginTx(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to begin transaction")
+		resp.Message = "Failed to remove user roles"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	defer db.Rollback()
+
+	removedRoles, err := db.RemoveAllUserRoles(ctx, input.UserID)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to remove all user roles")
+		resp.Message = "Failed to remove user roles"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	now := clock.Now()
+	for _, roleName := range removedRoles {
+		if err := db.InsertPermissionAudit(ctx, input.ActorId, input.UserID, roleName, AuditActionRevoke, now); err != nil {
+			log.Err(err).Str("traceId", input.TraceId).Msg("failed to write audit row")
+			resp.Message = "Failed to remove user roles"
+			resp.ErrorCode = ErrorCodeInternal
+			return resp
+		}
+	}
+
+	if err := db.Commit(); err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to commit")
+		resp.Message = "Failed to remove user roles"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	resp.Success = true
+	resp.Message = "All user roles removed successfully"
+	return resp
+}
+
 // AssignPermissionToRole adds a permission to a role's meaning. The
 // permission must be registered in the catalog; the super_user role cannot
 // be modified — it is a wildcard by design and bootstrap-only (P0-13). The
@@ -464,5 +522,157 @@ func (s *service) RemovePermissionFromRole(ctx context.Context, input *RemovePer
 
 	resp.Success = true
 	resp.Message = "Permission removed from role successfully"
+	return resp
+}
+
+// ListRoles returns all roles and their assigned permissions.
+func (s *service) ListRoles(ctx context.Context, input *ListRolesInput) *ListRolesOutput {
+	resp := &ListRolesOutput{TraceId: input.TraceId}
+	if input.TraceId == "" {
+		log.Warn().Msg("TraceId empty")
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	db, err := s.storage.BeginTx(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to begin transaction")
+		resp.Message = "Failed to list roles"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	defer db.Rollback()
+
+	roles, err := db.ListRoles(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to list roles")
+		resp.Message = "Failed to list roles"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	resp.Success = true
+	resp.Message = "Roles retrieved successfully"
+	resp.Roles = roles
+	return resp
+}
+
+// ListPermissions returns all permissions registered in the catalog.
+func (s *service) ListPermissions(ctx context.Context, input *ListPermissionsInput) *ListPermissionsOutput {
+	resp := &ListPermissionsOutput{TraceId: input.TraceId}
+	if input.TraceId == "" {
+		log.Warn().Msg("TraceId empty")
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	db, err := s.storage.BeginTx(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to begin transaction")
+		resp.Message = "Failed to list permissions"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	defer db.Rollback()
+
+	perms, err := db.ListPermissions(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to list permissions")
+		resp.Message = "Failed to list permissions"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	resp.Success = true
+	resp.Message = "Permissions retrieved successfully"
+	resp.Permissions = perms
+	return resp
+}
+
+// GetUserRoles returns the role names assigned to a user.
+func (s *service) GetUserRoles(ctx context.Context, input *GetUserRolesInput) *GetUserRolesOutput {
+	resp := &GetUserRolesOutput{TraceId: input.TraceId}
+	if input.TraceId == "" {
+		log.Warn().Msg("TraceId empty")
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+	if input.UserID == 0 {
+		log.Warn().Msg("User ID empty")
+		resp.Message = "User ID is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	db, err := s.storage.BeginTx(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to begin transaction")
+		resp.Message = "Failed to get user roles"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	defer db.Rollback()
+
+	roles, err := db.GetUserRoles(ctx, input.UserID)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to get user roles")
+		resp.Message = "Failed to get user roles"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	resp.Success = true
+	resp.Message = "User roles retrieved successfully"
+	resp.Roles = roles
+	return resp
+}
+
+// ListPermissionAudit returns a paginated slice of permission audit log rows.
+func (s *service) ListPermissionAudit(ctx context.Context, input *ListPermissionAuditInput) *ListPermissionAuditOutput {
+	resp := &ListPermissionAuditOutput{TraceId: input.TraceId}
+	if input.TraceId == "" {
+		log.Warn().Msg("TraceId empty")
+		resp.Message = "TraceId is mandatory"
+		resp.ErrorCode = ErrorCodeValidation
+		return resp
+	}
+
+	page, size := input.Page, input.Size
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 {
+		size = 20
+	}
+	if size > 100 {
+		size = 100
+	}
+
+	db, err := s.storage.BeginTx(ctx)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to begin transaction")
+		resp.Message = "Failed to list permission audit"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+	defer db.Rollback()
+
+	entries, total, err := db.ListPermissionAudit(ctx, page, size, input.TargetId, input.ActorId)
+	if err != nil {
+		log.Err(err).Str("traceId", input.TraceId).Msg("failed to list permission audit")
+		resp.Message = "Failed to list permission audit"
+		resp.ErrorCode = ErrorCodeInternal
+		return resp
+	}
+
+	resp.Success = true
+	resp.Message = "Permission audit retrieved successfully"
+	resp.Entries = entries
+	resp.Total = total
+	resp.Page = page
+	resp.Size = size
 	return resp
 }

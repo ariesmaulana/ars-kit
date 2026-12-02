@@ -28,6 +28,7 @@ func TestUserListUsers(t *testing.T) {
 				message           string
 				expectedCountMock int
 				total             int
+				pageSize          int
 				usernames         []string
 			}
 
@@ -93,6 +94,9 @@ func TestUserListUsers(t *testing.T) {
 				}
 
 				assert.Equal(t, r.expected.total, output.Total, r.name)
+				if r.expected.pageSize > 0 {
+					assert.Equal(t, r.expected.pageSize, output.Size, r.name)
+				}
 				listed := make([]string, 0, len(output.Users))
 				for _, u := range output.Users {
 					listed = append(listed, u.Username)
@@ -144,6 +148,25 @@ func TestUserListUsers(t *testing.T) {
 							expectedCountMock: 1,
 							total:             1,
 							usernames:         []string{"testuser1"},
+						},
+						permissionCheck: createGrantedPermissionCheck(),
+					},
+					{
+						name: "Should clamp oversized page size to 100",
+						input: &input{
+							traceId: "trace-test",
+							actorId: Users[0].Id,
+							page:    1,
+							size:    500,
+							filter:  "",
+						},
+						expected: &expected{
+							success:           true,
+							message:           "Users retrieved successfully",
+							expectedCountMock: 1,
+							total:             2,
+							pageSize:          100,
+							usernames:         []string{"testuser1", "testuser2"},
 						},
 						permissionCheck: createGrantedPermissionCheck(),
 					},
@@ -459,9 +482,12 @@ func TestUserDeleteUser(t *testing.T) {
 				userID  int
 			}
 			type expected struct {
-				success           bool
-				message           string
-				expectedCountMock int
+				success               bool
+				message               string
+				expectedCountMock     int
+				expectedRemoveRoles   int
+				expectedAvatarDeletes int
+				deletedAvatarKey      string
 			}
 
 			type testRow struct {
@@ -469,6 +495,7 @@ func TestUserDeleteUser(t *testing.T) {
 				input           *input
 				expected        *expected
 				permissionCheck *permission.CheckPermissionOutput
+				setupAvatarKey  string
 			}
 
 			suite.Setup(func(ctx context.Context, app *UserApp) {
@@ -501,12 +528,32 @@ func TestUserDeleteUser(t *testing.T) {
 				ctx := context.Background()
 
 				counter := &testsuite.Counter{}
+				removeRolesCounter := &testsuite.Counter{}
+				uploadDeleteCounter := &testsuite.Counter{}
 
 				app.PermissionSvcMock.CheckPermissionStub = func(ctx context.Context, input *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
 					assert.Equal(t, r.input.actorId, input.UserID, r.name)
 					assert.Equal(t, "super_user", input.Permission, r.name)
 					counter.Inc()
 					return r.permissionCheck
+				}
+				app.PermissionSvcMock.RemoveAllUserRolesStub = func(ctx context.Context, input *permission.RemoveAllUserRolesInput) *permission.RemoveAllUserRolesOutput {
+					assert.Equal(t, r.input.userID, input.UserID, r.name)
+					assert.Equal(t, r.input.actorId, input.ActorId, r.name)
+					removeRolesCounter.Inc()
+					return &permission.RemoveAllUserRolesOutput{Success: true, Message: "All user roles removed successfully"}
+				}
+				app.UploadMock.DeleteStub = func(ctx context.Context, key string) error {
+					assert.Equal(t, r.expected.deletedAvatarKey, key, r.name)
+					uploadDeleteCounter.Inc()
+					return nil
+				}
+
+				if r.setupAvatarKey != "" {
+					tx, err := app.Storage.BeginTx(ctx)
+					assert.NoError(t, err)
+					assert.NoError(t, tx.UpdateAvatarKey(ctx, r.input.userID, r.setupAvatarKey))
+					assert.NoError(t, tx.Commit())
 				}
 
 				initialUsers := app.Helper.GetAllUsers(ctx, t)
@@ -522,6 +569,8 @@ func TestUserDeleteUser(t *testing.T) {
 				assert.Equal(t, r.expected.success, output.Success, r.name)
 				assert.Equal(t, r.expected.message, output.Message, r.name)
 				assert.Equal(t, r.expected.expectedCountMock, counter.Total(), r.name+" - super user check call count")
+				assert.Equal(t, r.expected.expectedRemoveRoles, removeRolesCounter.Total(), r.name+" - remove all user roles call count")
+				assert.Equal(t, r.expected.expectedAvatarDeletes, uploadDeleteCounter.Total(), r.name+" - avatar delete call count")
 
 				if r.expected.success == false {
 					assert.Equal(t, initialUsers, afterUsers, r.name)
@@ -553,9 +602,28 @@ func TestUserDeleteUser(t *testing.T) {
 							userID:  Users[0].Id,
 						},
 						expected: &expected{
-							success:           true,
-							message:           "User deleted successfully",
-							expectedCountMock: 1,
+							success:             true,
+							message:             "User deleted successfully",
+							expectedCountMock:   1,
+							expectedRemoveRoles: 1,
+						},
+						permissionCheck: createGrantedPermissionCheck(),
+					},
+					{
+						name: "Should delete user avatar and roles when deleted user has an avatar",
+						input: &input{
+							traceId: "trace-test-avatar-del",
+							actorId: Users[1].Id,
+							userID:  Users[1].Id,
+						},
+						setupAvatarKey: "avatars/user2.jpg",
+						expected: &expected{
+							success:               true,
+							message:               "User deleted successfully",
+							expectedCountMock:     1,
+							expectedRemoveRoles:   1,
+							expectedAvatarDeletes: 1,
+							deletedAvatarKey:      "avatars/user2.jpg",
 						},
 						permissionCheck: createGrantedPermissionCheck(),
 					},
@@ -718,6 +786,10 @@ func TestUserUpdateStatus(t *testing.T) {
 				}
 
 				beforeActive := app.Helper.CountActiveRefreshTokens(ctx, t, r.input.target)
+				beforeVersion := 0
+				if r.input.target != 0 {
+					beforeVersion = app.Helper.GetUserTokenVersion(ctx, t, r.input.target)
+				}
 
 				output := app.Service.UpdateUserStatus(ctx, &user.UpdateUserStatusInput{
 					TraceId:      r.input.traceId,
@@ -740,8 +812,13 @@ func TestUserUpdateStatus(t *testing.T) {
 				}
 				assert.Equal(t, r.expected.statusAfter, got.Status, r.name)
 
-				if r.expected.activeTokensRevoked && beforeActive > 0 {
-					assert.Zero(t, app.Helper.CountActiveRefreshTokens(ctx, t, r.input.target), r.name)
+				if r.expected.activeTokensRevoked {
+					if beforeActive > 0 {
+						assert.Zero(t, app.Helper.CountActiveRefreshTokens(ctx, t, r.input.target), r.name)
+					}
+					assert.Equal(t, beforeVersion+1, app.Helper.GetUserTokenVersion(ctx, t, r.input.target), r.name+" - token_version must bump")
+				} else {
+					assert.Equal(t, beforeVersion, app.Helper.GetUserTokenVersion(ctx, t, r.input.target), r.name+" - token_version must stay unchanged")
 				}
 			}
 
@@ -920,6 +997,276 @@ func TestUserUpdateStatus(t *testing.T) {
 						},
 						permissionCheck: &permission.CheckPermissionOutput{Success: true, HasPermission: true},
 					},
+				})
+			})
+		})
+	})
+}
+
+func TestUserAdminRBACReads(t *testing.T) {
+	RunTest(t, func(t *testing.T, suite *TestSuite) {
+		suite.Describe(t, "User Admin RBAC read endpoints", func() {
+			var Users []DataUser
+
+			suite.Setup(func(ctx context.Context, app *UserApp) {
+				Users = []DataUser{
+					{Idx: 0, Username: "adminrbac", Email: "adminrbac@example.com", FullName: "Admin RBAC", Password: "password123"},
+					{Idx: 1, Username: "targetrbac", Email: "targetrbac@example.com", FullName: "Target RBAC", Password: "password123"},
+				}
+				for i, u := range Users {
+					inserted := app.Helper.InsertUserWithHashedPassword(ctx, t, u.Username, u.Email, u.FullName, u.Password)
+					Users[i].Id = inserted.Id
+				}
+			})
+
+			suite.Run(t, "RBAC read scenarios", func(t *testing.T, ctx context.Context, app *UserApp) {
+				t.Run("ListRoles scenarios", func(t *testing.T) {
+					rows := []struct {
+						name            string
+						traceId         string
+						actorId         int
+						permissionCheck *permission.CheckPermissionOutput
+						listOut         *permission.ListRolesOutput
+						wantSuccess     bool
+						wantCode        user.ErrorCode
+						wantCheckCount  int
+						wantPermCalls   int
+					}{
+						{
+							name:            "succeeds for super_user",
+							traceId:         "trace-roles",
+							actorId:         Users[0].Id,
+							permissionCheck: createGrantedPermissionCheck(),
+							listOut:         &permission.ListRolesOutput{Success: true, Message: "Roles retrieved successfully", Roles: []permission.Role{{Id: 1, Name: "member", Permissions: []string{"default"}}}},
+							wantSuccess:     true,
+							wantCheckCount:  1,
+							wantPermCalls:   1,
+						},
+						{
+							name:            "forbidden when lacking super_user",
+							traceId:         "trace-roles",
+							actorId:         Users[0].Id,
+							permissionCheck: createDeniedPermissionCheck(),
+							wantSuccess:     false,
+							wantCode:        user.ErrorCodeForbidden,
+							wantCheckCount:  1,
+							wantPermCalls:   0,
+						},
+						{
+							name:        "validation fails on empty TraceId",
+							traceId:     "",
+							actorId:     Users[0].Id,
+							wantSuccess: false,
+							wantCode:    user.ErrorCodeValidation,
+						},
+					}
+					for _, r := range rows {
+						checkCounter := &testsuite.Counter{}
+						permCounter := &testsuite.Counter{}
+						app.PermissionSvcMock.CheckPermissionStub = func(_ context.Context, in *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+							assert.Equal(t, user.PermissionSuperUser, in.Permission, r.name)
+							assert.Equal(t, r.actorId, in.UserID, r.name)
+							checkCounter.Inc()
+							return r.permissionCheck
+						}
+						app.PermissionSvcMock.ListRolesStub = func(_ context.Context, in *permission.ListRolesInput) *permission.ListRolesOutput {
+							assert.Equal(t, r.traceId, in.TraceId, r.name)
+							permCounter.Inc()
+							return r.listOut
+						}
+
+						out := app.Service.ListRoles(ctx, &user.ListRolesInput{TraceId: r.traceId, ActorId: r.actorId})
+						assert.Equal(t, r.wantSuccess, out.Success, r.name)
+						assert.Equal(t, r.wantCode, out.ErrorCode, r.name)
+						assert.Equal(t, r.wantCheckCount, checkCounter.Total(), r.name)
+						assert.Equal(t, r.wantPermCalls, permCounter.Total(), r.name)
+					}
+				})
+
+				t.Run("ListPermissions scenarios", func(t *testing.T) {
+					rows := []struct {
+						name            string
+						traceId         string
+						actorId         int
+						permissionCheck *permission.CheckPermissionOutput
+						listOut         *permission.ListPermissionsOutput
+						wantSuccess     bool
+						wantCode        user.ErrorCode
+						wantCheckCount  int
+						wantPermCalls   int
+					}{
+						{
+							name:            "succeeds for super_user",
+							traceId:         "trace-perms",
+							actorId:         Users[0].Id,
+							permissionCheck: createGrantedPermissionCheck(),
+							listOut:         &permission.ListPermissionsOutput{Success: true, Message: "Permissions retrieved successfully", Permissions: []string{"default"}},
+							wantSuccess:     true,
+							wantCheckCount:  1,
+							wantPermCalls:   1,
+						},
+						{
+							name:            "forbidden when lacking super_user",
+							traceId:         "trace-perms",
+							actorId:         Users[0].Id,
+							permissionCheck: createDeniedPermissionCheck(),
+							wantSuccess:     false,
+							wantCode:        user.ErrorCodeForbidden,
+							wantCheckCount:  1,
+							wantPermCalls:   0,
+						},
+					}
+					for _, r := range rows {
+						checkCounter := &testsuite.Counter{}
+						permCounter := &testsuite.Counter{}
+						app.PermissionSvcMock.CheckPermissionStub = func(_ context.Context, in *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+							checkCounter.Inc()
+							return r.permissionCheck
+						}
+						app.PermissionSvcMock.ListPermissionsStub = func(_ context.Context, in *permission.ListPermissionsInput) *permission.ListPermissionsOutput {
+							permCounter.Inc()
+							return r.listOut
+						}
+
+						out := app.Service.ListPermissions(ctx, &user.ListPermissionsInput{TraceId: r.traceId, ActorId: r.actorId})
+						assert.Equal(t, r.wantSuccess, out.Success, r.name)
+						assert.Equal(t, r.wantCode, out.ErrorCode, r.name)
+						assert.Equal(t, r.wantCheckCount, checkCounter.Total(), r.name)
+						assert.Equal(t, r.wantPermCalls, permCounter.Total(), r.name)
+					}
+				})
+
+				t.Run("GetUserRoles scenarios", func(t *testing.T) {
+					rows := []struct {
+						name            string
+						traceId         string
+						actorId         int
+						targetId        int
+						permissionCheck *permission.CheckPermissionOutput
+						rolesOut        *permission.GetUserRolesOutput
+						wantSuccess     bool
+						wantCode        user.ErrorCode
+						wantCheckCount  int
+						wantRoleCalls   int
+					}{
+						{
+							name:            "succeeds for existing target",
+							traceId:         "trace-uroles",
+							actorId:         Users[0].Id,
+							targetId:        Users[1].Id,
+							permissionCheck: createGrantedPermissionCheck(),
+							rolesOut:        &permission.GetUserRolesOutput{Success: true, Message: "User roles retrieved successfully", Roles: []string{"member"}},
+							wantSuccess:     true,
+							wantCheckCount:  1,
+							wantRoleCalls:   1,
+						},
+						{
+							name:            "returns ErrorCodeNotFound when user missing",
+							traceId:         "trace-uroles",
+							actorId:         Users[0].Id,
+							targetId:        999999,
+							permissionCheck: createGrantedPermissionCheck(),
+							wantSuccess:     false,
+							wantCode:        user.ErrorCodeNotFound,
+							wantCheckCount:  1,
+							wantRoleCalls:   0,
+						},
+						{
+							name:            "forbidden when lacking super_user",
+							traceId:         "trace-uroles",
+							actorId:         Users[0].Id,
+							targetId:        Users[1].Id,
+							permissionCheck: createDeniedPermissionCheck(),
+							wantSuccess:     false,
+							wantCode:        user.ErrorCodeForbidden,
+							wantCheckCount:  1,
+							wantRoleCalls:   0,
+						},
+					}
+					for _, r := range rows {
+						checkCounter := &testsuite.Counter{}
+						roleCounter := &testsuite.Counter{}
+						app.PermissionSvcMock.CheckPermissionStub = func(_ context.Context, in *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+							checkCounter.Inc()
+							return r.permissionCheck
+						}
+						app.PermissionSvcMock.GetUserRolesStub = func(_ context.Context, in *permission.GetUserRolesInput) *permission.GetUserRolesOutput {
+							assert.Equal(t, r.targetId, in.UserID, r.name)
+							roleCounter.Inc()
+							return r.rolesOut
+						}
+
+						out := app.Service.GetUserRoles(ctx, &user.GetUserRolesInput{
+							TraceId:      r.traceId,
+							ActorId:      r.actorId,
+							TargetUserId: r.targetId,
+						})
+						assert.Equal(t, r.wantSuccess, out.Success, r.name)
+						assert.Equal(t, r.wantCode, out.ErrorCode, r.name)
+						assert.Equal(t, r.wantCheckCount, checkCounter.Total(), r.name)
+						assert.Equal(t, r.wantRoleCalls, roleCounter.Total(), r.name)
+					}
+				})
+
+				t.Run("ListPermissionAudit scenarios", func(t *testing.T) {
+					target := Users[1].Id
+					actorRef := Users[0].Id
+					rows := []struct {
+						name            string
+						traceId         string
+						actorId         int
+						page            int
+						size            int
+						permissionCheck *permission.CheckPermissionOutput
+						auditOut        *permission.ListPermissionAuditOutput
+						wantSuccess     bool
+						wantCode        user.ErrorCode
+						wantSizePassed  int
+					}{
+						{
+							name:            "clamps size>100 and forwards filters",
+							traceId:         "trace-audit",
+							actorId:         Users[0].Id,
+							page:            0,
+							size:            250,
+							permissionCheck: createGrantedPermissionCheck(),
+							auditOut:        &permission.ListPermissionAuditOutput{Success: true, Message: "Permission audit retrieved successfully", Page: 1, Size: 100, Total: 1},
+							wantSuccess:     true,
+							wantSizePassed:  100,
+						},
+						{
+							name:            "forbidden when lacking super_user",
+							traceId:         "trace-audit",
+							actorId:         Users[0].Id,
+							page:            1,
+							size:            10,
+							permissionCheck: createDeniedPermissionCheck(),
+							wantSuccess:     false,
+							wantCode:        user.ErrorCodeForbidden,
+						},
+					}
+					for _, r := range rows {
+						app.PermissionSvcMock.CheckPermissionStub = func(_ context.Context, in *permission.CheckPermissionInput) *permission.CheckPermissionOutput {
+							return r.permissionCheck
+						}
+						app.PermissionSvcMock.ListPermissionAuditStub = func(_ context.Context, in *permission.ListPermissionAuditInput) *permission.ListPermissionAuditOutput {
+							assert.Equal(t, r.wantSizePassed, in.Size, r.name)
+							assert.Equal(t, &target, in.TargetId, r.name)
+							assert.Equal(t, &actorRef, in.ActorId, r.name)
+							return r.auditOut
+						}
+
+						out := app.Service.ListPermissionAudit(ctx, &user.ListPermissionAuditInput{
+							TraceId:  r.traceId,
+							ActorId:  r.actorId,
+							Page:     r.page,
+							Size:     r.size,
+							TargetId: &target,
+							ActorRef: &actorRef,
+						})
+						assert.Equal(t, r.wantSuccess, out.Success, r.name)
+						assert.Equal(t, r.wantCode, out.ErrorCode, r.name)
+					}
 				})
 			})
 		})

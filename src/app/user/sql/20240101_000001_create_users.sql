@@ -57,3 +57,8 @@ CREATE INDEX IF NOT EXISTS idx_email_tokens_user_purpose
     ON email_tokens (user_id, purpose);
 
 -- +goose Down
+DROP TABLE IF EXISTS email_tokens;
+DROP TABLE IF EXISTS password_history;
+DROP TABLE IF EXISTS refresh_tokens;
+DROP TABLE IF EXISTS users;
+DROP TYPE IF EXISTS user_status;

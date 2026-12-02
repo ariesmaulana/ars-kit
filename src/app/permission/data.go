@@ -33,9 +33,10 @@ const (
 
 // Role is one entry of the roles table.
 type Role struct {
-	Id        int
-	Name      string
-	CreatedAt time.Time
+	Id          int
+	Name        string
+	Permissions []string
+	CreatedAt   time.Time
 }
 
 // PermissionAudit is one entry of the grant/revoke audit trail. It records

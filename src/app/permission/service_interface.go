@@ -19,6 +19,10 @@ type Service interface {
 	// audited.
 	UnassignRole(ctx context.Context, input *UnassignRoleInput) *UnassignRoleOutput
 
+	// RemoveAllUserRoles removes all roles held by a target user (e.g. during
+	// user deletion / GDPR erasure). Every removed role is audited.
+	RemoveAllUserRoles(ctx context.Context, input *RemoveAllUserRolesInput) *RemoveAllUserRolesOutput
+
 	// AssignPermissionToRole adds a permission to a role's meaning. The
 	// permission must exist in the catalog; the super_user role cannot be
 	// modified (wildcard by design, bootstrap-only). Audited.
@@ -27,6 +31,18 @@ type Service interface {
 	// RemovePermissionFromRole removes a permission from a role's meaning.
 	// The super_user role cannot be modified. Audited.
 	RemovePermissionFromRole(ctx context.Context, input *RemovePermissionFromRoleInput) *RemovePermissionFromRoleOutput
+
+	// ListRoles lists all roles along with their assigned permissions.
+	ListRoles(ctx context.Context, input *ListRolesInput) *ListRolesOutput
+
+	// ListPermissions lists all permissions registered in the catalog.
+	ListPermissions(ctx context.Context, input *ListPermissionsInput) *ListPermissionsOutput
+
+	// GetUserRoles returns the role names assigned to a user.
+	GetUserRoles(ctx context.Context, input *GetUserRolesInput) *GetUserRolesOutput
+
+	// ListPermissionAudit lists paginated permission audit log entries.
+	ListPermissionAudit(ctx context.Context, input *ListPermissionAuditInput) *ListPermissionAuditOutput
 }
 
 type CheckPermissionInput struct {
@@ -73,6 +89,19 @@ type UnassignRoleOutput struct {
 	ErrorCode string
 }
 
+type RemoveAllUserRolesInput struct {
+	TraceId string
+	UserID  int
+	ActorId int
+}
+
+type RemoveAllUserRolesOutput struct {
+	Success   bool
+	Message   string
+	TraceId   string
+	ErrorCode string
+}
+
 type AssignPermissionToRoleInput struct {
 	TraceId    string
 	RoleName   string
@@ -100,4 +129,60 @@ type RemovePermissionFromRoleOutput struct {
 	Message   string
 	TraceId   string
 	ErrorCode string
+}
+
+type ListRolesInput struct {
+	TraceId string
+}
+
+type ListRolesOutput struct {
+	Success   bool
+	Message   string
+	TraceId   string
+	ErrorCode string
+	Roles     []Role
+}
+
+type ListPermissionsInput struct {
+	TraceId string
+}
+
+type ListPermissionsOutput struct {
+	Success     bool
+	Message     string
+	TraceId     string
+	ErrorCode   string
+	Permissions []string
+}
+
+type GetUserRolesInput struct {
+	TraceId string
+	UserID  int
+}
+
+type GetUserRolesOutput struct {
+	Success   bool
+	Message   string
+	TraceId   string
+	ErrorCode string
+	Roles     []string
+}
+
+type ListPermissionAuditInput struct {
+	TraceId  string
+	Page     int
+	Size     int
+	TargetId *int
+	ActorId  *int
+}
+
+type ListPermissionAuditOutput struct {
+	Success   bool
+	Message   string
+	TraceId   string
+	ErrorCode string
+	Entries   []PermissionAudit
+	Total     int
+	Page      int
+	Size      int
 }

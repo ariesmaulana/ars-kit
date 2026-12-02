@@ -73,16 +73,9 @@ func main() {
 		fmt.Println("[migrate] Done.")
 
 	case "down":
-		for _, d := range domains {
-			provider, err := newProvider(db, d)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "[migrate] %v\n", err)
-				os.Exit(1)
-			}
-			if _, err := provider.Down(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "[migrate] down failed for %s: %v\n", d.Name, err)
-				os.Exit(1)
-			}
+		if err := database.Down(ctx, db, domains); err != nil {
+			fmt.Fprintf(os.Stderr, "[migrate] %v\n", err)
+			os.Exit(1)
 		}
 		fmt.Println("[migrate] Rolled back one version.")
 

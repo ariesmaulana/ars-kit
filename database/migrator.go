@@ -71,3 +71,18 @@ func Run(db *sql.DB, schema string, domains []Domain) error {
 	}
 	return nil
 }
+
+// Down rolls back one migration version per domain in reverse dependency order.
+func Down(ctx context.Context, db *sql.DB, domains []Domain) error {
+	for i := len(domains) - 1; i >= 0; i-- {
+		d := domains[i]
+		provider, err := NewProvider(db, d)
+		if err != nil {
+			return fmt.Errorf("migrate down %s: %w", d.Name, err)
+		}
+		if _, err := provider.Down(ctx); err != nil {
+			return fmt.Errorf("migrate down %s: %w", d.Name, err)
+		}
+	}
+	return nil
+}

@@ -39,6 +39,7 @@ type JWTClaims struct {
 // JWTConfig holds JWT configuration
 type JWTConfig struct {
 	SecretKey              string
+	ExpirationMinutes      int // Takes precedence over ExpirationHours when > 0
 	ExpirationHours        int
 	RefreshExpirationHours int
 	CookieName             string
@@ -64,7 +65,7 @@ type JWTService struct {
 
 // NewJWTService creates a new JWT service
 func NewJWTService(config JWTConfig) *JWTService {
-	if config.ExpirationHours == 0 {
+	if config.ExpirationMinutes <= 0 && config.ExpirationHours <= 0 {
 		config.ExpirationHours = 24 // default 24 hours
 	}
 	if config.RefreshExpirationHours == 0 {
@@ -108,6 +109,14 @@ func (j *JWTService) now() time.Time {
 	return clock.Now()
 }
 
+// AccessExpiration returns the access JWT lifetime.
+func (j *JWTService) AccessExpiration() time.Duration {
+	if j.config.ExpirationMinutes > 0 {
+		return time.Minute * time.Duration(j.config.ExpirationMinutes)
+	}
+	return time.Hour * time.Duration(j.config.ExpirationHours)
+}
+
 // RefreshExpiration returns the refresh token lifetime.
 func (j *JWTService) RefreshExpiration() time.Duration {
 	return time.Hour * time.Duration(j.config.RefreshExpirationHours)
@@ -116,6 +125,7 @@ func (j *JWTService) RefreshExpiration() time.Duration {
 // GenerateToken generates a new access JWT. The token carries a unique jti,
 // the configured issuer and audience, and the token_version it was issued at.
 func (j *JWTService) GenerateToken(userId int, username string, tokenVersion int) (string, error) {
+	now := j.now()
 	claims := JWTClaims{
 		UserId:       userId,
 		Username:     username,
@@ -124,9 +134,9 @@ func (j *JWTService) GenerateToken(userId int, username string, tokenVersion int
 			ID:        xid.New().String(),
 			Issuer:    j.config.Issuer,
 			Audience:  jwt.ClaimStrings{j.config.Audience},
-			ExpiresAt: jwt.NewNumericDate(j.now().Add(time.Hour * time.Duration(j.config.ExpirationHours))),
-			IssuedAt:  jwt.NewNumericDate(j.now()),
-			NotBefore: jwt.NewNumericDate(j.now()),
+			ExpiresAt: jwt.NewNumericDate(now.Add(j.AccessExpiration())),
+			IssuedAt:  jwt.NewNumericDate(now),
+			NotBefore: jwt.NewNumericDate(now),
 		},
 	}
 
@@ -186,7 +196,7 @@ func (j *JWTService) SetTokenCookie(c echo.Context, token string) {
 		Value:    token,
 		Path:     "/",
 		Domain:   j.config.CookieDomain,
-		MaxAge:   j.config.ExpirationHours * 3600,
+		MaxAge:   int(j.AccessExpiration().Seconds()),
 		Secure:   j.config.CookieSecure,
 		HttpOnly: j.config.CookieHTTPOnly,
 		SameSite: http.SameSiteStrictMode,

@@ -105,6 +105,33 @@ func (st *storageTx) UnassignRole(ctx context.Context, userID int, roleName stri
 	return nil
 }
 
+func (st *storageTx) RemoveAllUserRoles(ctx context.Context, userID int) ([]string, error) {
+	rows, err := st.tx.Query(ctx,
+		`DELETE FROM user_roles ur
+		 USING roles r
+		 WHERE ur.role_id = r.id AND ur.user_id = $1
+		 RETURNING r.name`,
+		userID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to remove all user roles: %w", err)
+	}
+	defer rows.Close()
+
+	var roles []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("failed to scan removed role: %w", err)
+		}
+		roles = append(roles, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate removed roles: %w", err)
+	}
+	return roles, nil
+}
+
 func (st *storageTx) CountRoleHolders(ctx context.Context, roleName string) (int, error) {
 	var count int
 	err := st.tx.QueryRow(ctx,
@@ -170,6 +197,152 @@ func (st *storageTx) InsertPermissionAudit(ctx context.Context, actorID int, tar
 		return fmt.Errorf("failed to insert permission audit: %w", err)
 	}
 	return nil
+}
+
+func (st *storageTx) ListRoles(ctx context.Context) ([]Role, error) {
+	rows, err := st.tx.Query(ctx, `SELECT id, name, created_at FROM roles ORDER BY name ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list roles: %w", err)
+	}
+	defer rows.Close()
+
+	roles := make([]Role, 0)
+	byID := make(map[int]int)
+	for rows.Next() {
+		var r Role
+		if err := rows.Scan(&r.Id, &r.Name, &r.CreatedAt); err != nil {
+			return nil, fmt.Errorf("failed to scan role row: %w", err)
+		}
+		r.Permissions = make([]string, 0)
+		byID[r.Id] = len(roles)
+		roles = append(roles, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate role rows: %w", err)
+	}
+
+	permRows, err := st.tx.Query(ctx, `SELECT role_id, permission FROM role_permissions ORDER BY permission ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list role permissions: %w", err)
+	}
+	defer permRows.Close()
+
+	for permRows.Next() {
+		var roleID int
+		var perm string
+		if err := permRows.Scan(&roleID, &perm); err != nil {
+			return nil, fmt.Errorf("failed to scan role permission row: %w", err)
+		}
+		if idx, ok := byID[roleID]; ok {
+			roles[idx].Permissions = append(roles[idx].Permissions, perm)
+		}
+	}
+	if err := permRows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate role permission rows: %w", err)
+	}
+
+	return roles, nil
+}
+
+func (st *storageTx) ListPermissions(ctx context.Context) ([]string, error) {
+	rows, err := st.tx.Query(ctx, `SELECT permission FROM permissions ORDER BY permission ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list permissions: %w", err)
+	}
+	defer rows.Close()
+
+	perms := make([]string, 0)
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("failed to scan permission row: %w", err)
+		}
+		perms = append(perms, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate permission rows: %w", err)
+	}
+	return perms, nil
+}
+
+func (st *storageTx) GetUserRoles(ctx context.Context, userID int) ([]string, error) {
+	rows, err := st.tx.Query(ctx,
+		`SELECT r.name
+		 FROM user_roles ur
+		 JOIN roles r ON r.id = ur.role_id
+		 WHERE ur.user_id = $1
+		 ORDER BY r.name ASC`,
+		userID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user roles: %w", err)
+	}
+	defer rows.Close()
+
+	roles := make([]string, 0)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("failed to scan user role row: %w", err)
+		}
+		roles = append(roles, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate user role rows: %w", err)
+	}
+	return roles, nil
+}
+
+func (st *storageTx) ListPermissionAudit(ctx context.Context, page, size int, targetID, actorID *int) ([]PermissionAudit, int, error) {
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 {
+		size = 20
+	}
+	if size > 100 {
+		size = 100
+	}
+	offset := (page - 1) * size
+
+	var total int
+	err := st.tx.QueryRow(ctx,
+		`SELECT COUNT(*)
+		 FROM permission_audit
+		 WHERE ($1::int IS NULL OR target_id = $1)
+		   AND ($2::int IS NULL OR actor_id = $2)`,
+		targetID, actorID,
+	).Scan(&total)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to count permission audit rows: %w", err)
+	}
+
+	rows, err := st.tx.Query(ctx,
+		`SELECT id, actor_id, target_id, permission, action, created_at
+		 FROM permission_audit
+		 WHERE ($1::int IS NULL OR target_id = $1)
+		   AND ($2::int IS NULL OR actor_id = $2)
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT $3 OFFSET $4`,
+		targetID, actorID, size, offset,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to list permission audit rows: %w", err)
+	}
+	defer rows.Close()
+
+	entries := make([]PermissionAudit, 0)
+	for rows.Next() {
+		var e PermissionAudit
+		if err := rows.Scan(&e.Id, &e.ActorId, &e.TargetId, &e.Permission, &e.Action, &e.CreatedAt); err != nil {
+			return nil, 0, fmt.Errorf("failed to scan permission audit row: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("failed to iterate permission audit rows: %w", err)
+	}
+	return entries, total, nil
 }
 
 func (st *storageTx) Commit() error {
